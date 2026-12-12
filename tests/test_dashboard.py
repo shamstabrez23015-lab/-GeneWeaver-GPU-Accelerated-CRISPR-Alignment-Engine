@@ -14,12 +14,15 @@ from src.dashboard import (
     DEMO_ALIGNMENT_RESULTS,
     DEMO_LABEL_TEXT,
     BenchmarkResultsPanel,
+    DistributedStatusPanel,
     GeneWeaverApp,
     GpuMemoryPanel,
     GpuStatusPanel,
     ProcessingInfoPanel,
     ProjectStatusPanel,
     ResultsPanel,
+    ScoringResultsPanel,
+    detect_dask_availability,
     format_bytes,
 )
 
@@ -2526,5 +2529,366 @@ def test_existing_dashboard_features_unaffected_by_gpu_diagnostics() -> None:
             app.update_gpu_diagnostics(_SAMPLE_DIAG_UNAVAILABLE)
             assert "Unavailable" in str(app.query_one("#gpu-status", Label).render())
             assert "Not available" in str(app.query_one("#gpu-memory-total", Label).render())
+
+    _run(_inner())
+
+
+# =============================================================================
+# Week 3 Day 1 Tests: Distributed Status, Scoring Results, Alignment Layout
+# =============================================================================
+
+
+def test_distributed_status_panel_instantiation_and_initial_state() -> None:
+    """Verify DistributedStatusPanel instantiates with safe initial states and no fake workers."""
+    panel = DistributedStatusPanel()
+    assert panel.border_title == "Distributed Processing"
+    assert "Not checked" in str(panel.dask_availability_widget.render())
+    assert "Not checked" in str(panel.scheduler_status_widget.render())
+    assert "Not available" in str(panel.workers_widget.render())
+    assert "Not started" in str(panel.processing_state_widget.render())
+    assert "Not available" in str(panel.task_counts_widget.render())
+
+
+def test_detect_dask_availability_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify detect_dask_availability reports unavailable when dask/distributed are absent."""
+    monkeypatch.setattr("src.dashboard.importlib.util.find_spec", lambda name: None)
+    info = detect_dask_availability()
+    assert info["dask_available"] is False
+    assert info["scheduler_available"] is False
+    assert info["state"] == "Unavailable"
+    assert info["workers"] is None
+    assert "unavailable" in info["message"].lower()
+
+
+def test_detect_dask_availability_when_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify detect_dask_availability reports available without inventing workers."""
+    monkeypatch.setattr("src.dashboard.importlib.util.find_spec", lambda name: object())
+    info = detect_dask_availability()
+    assert info["dask_available"] is True
+    assert info["scheduler_available"] is False
+    assert info["state"] == "Idle"
+    assert info["workers"] is None
+
+
+def test_app_unavailable_dask_status_on_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify live dashboard handles unavailable Dask on launch without fake workers."""
+    monkeypatch.setattr("src.dashboard.importlib.util.find_spec", lambda name: None)
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test() as pilot:
+            dask_w = app.query_one("#distributed-dask-availability", Label)
+            sched_w = app.query_one("#distributed-scheduler-status", Label)
+            workers_w = app.query_one("#distributed-workers", Label)
+            state_w = app.query_one("#distributed-processing-state", Label)
+
+            assert "Unavailable" in str(dask_w.render())
+            assert "Unavailable" in str(sched_w.render())
+            assert "Not available" in str(workers_w.render())
+            assert "Unavailable" in str(state_w.render())
+            assert app.dask_available is False
+            assert app.scheduler_available is False
+
+    _run(_inner())
+
+
+@pytest.mark.parametrize("state", ["Running", "Completed", "Failed"])
+def test_update_distributed_status_processing_states(state: str) -> None:
+    """Verify Running, Completed, and Failed distributed states update cleanly."""
+    app = GeneWeaverApp()
+    app.update_distributed_status(
+        {
+            "dask_available": True,
+            "scheduler_available": True,
+            "state": state,
+            "workers": ["worker-a", "worker-b"],
+            "running_tasks": 2 if state == "Running" else 0,
+            "completed_tasks": 8 if state == "Completed" else 4,
+            "failed_tasks": 1 if state == "Failed" else 0,
+            "scheduler_address": "tcp://127.0.0.1:8786",
+            "message": f"Pipeline {state.lower()}",
+        }
+    )
+
+    assert state in str(app.query_one("#distributed-processing-state").render())
+    assert "Available" in str(app.query_one("#distributed-dask-availability").render())
+    assert "tcp://127.0.0.1:8786" in str(app.query_one("#distributed-scheduler-status").render())
+    assert "2 active (worker-a, worker-b)" in str(app.query_one("#distributed-workers").render())
+    assert f"Pipeline {state.lower()}" in str(app.query_one("#distributed-status-message").render())
+
+
+def test_update_distributed_status_rejects_fake_workers_when_unavailable() -> None:
+    """Verify active workers cannot be reported when Dask or scheduler is unavailable."""
+    app = GeneWeaverApp()
+    with pytest.raises(ValueError, match="worker"):
+        app.update_distributed_status(
+            {
+                "dask_available": False,
+                "scheduler_available": False,
+                "state": "Unavailable",
+                "workers": ["fake-worker-1"],
+            }
+        )
+
+    with pytest.raises(ValueError, match="worker"):
+        app.update_distributed_status(
+            {
+                "dask_available": True,
+                "scheduler_available": False,
+                "state": "Idle",
+                "workers": 4,
+            }
+        )
+
+
+def test_scoring_results_panel_empty_state() -> None:
+    """Verify Biological Scoring Results shows an empty state initially and after clearing."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test() as pilot:
+            panel = app.query_one("#scoring-results-panel", ScoringResultsPanel)
+            assert panel.border_title == "Biological Scoring Results"
+
+            status_w = app.query_one("#scoring-status", Label)
+            summary_w = app.query_one("#scoring-summary", Label)
+            empty_w = app.query_one("#scoring-empty-state", Label)
+            table = app.query_one("#scoring-results-table", DataTable)
+
+            assert "No scoring results available" in str(status_w.render())
+            assert "Not available" in str(summary_w.render())
+            assert empty_w.display is True
+            assert table.row_count == 0
+            assert {str(c.label) for c in table.columns.values()} == {
+                "Target Sequence",
+                "Off-Target Sequence",
+                "Mismatch Count",
+                "PAM Info",
+                "Severity Score",
+            }
+
+            # Populate then clear
+            app.update_scoring_results(
+                [
+                    {
+                        "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                        "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                        "mismatch_count": 1,
+                        "pam_info": "NGG (TGG)",
+                        "severity_score": 0.425,
+                    }
+                ]
+            )
+            assert table.row_count == 1
+            assert empty_w.display is False
+
+            app.clear_scoring_results()
+            assert table.row_count == 0
+            assert empty_w.display is True
+            assert "No scoring results available" in str(status_w.render())
+            assert "Not available" in str(summary_w.render())
+
+    _run(_inner())
+
+
+def test_update_scoring_results_displays_all_fields() -> None:
+    """Verify target, off-target, mismatch count, PAM info, and severity score render properly."""
+    sample_scores = [
+        {
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 1,
+            "pam_info": "NGG (TGG)",
+            "severity_score": 0.65,
+        },
+        {
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+            "mismatch_count": 3,
+            "pam_info": "NGG (GGG)",
+            "severity_score": 0.125,
+        },
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test() as pilot:
+            app.update_scoring_results(sample_scores)
+            table = app.query_one("#scoring-results-table", DataTable)
+            assert table.row_count == 2
+            row_keys = list(table.rows.keys())
+
+            row0 = [str(table.get_cell(row_keys[0], c)) for c in table.columns]
+            assert "GAGTCCGAGCAGAAGAAGAATGG" in row0
+            assert "GAGTCCGATCAGAAGAAGAATGG" in row0
+            assert "1" in row0
+            assert "NGG (TGG)" in row0
+            assert "0.6500" in row0
+
+            summary_w = app.query_one("#scoring-summary", Label)
+            assert "Scored Sites: 2" in str(summary_w.render())
+            assert "0.6500" in str(summary_w.render())
+
+    _run(_inner())
+
+
+def test_update_scoring_results_validation() -> None:
+    """Verify invalid scoring payloads raise ValueError without corrupting state."""
+    app = GeneWeaverApp()
+    with pytest.raises(ValueError, match="pam_info"):
+        app.update_scoring_results(
+            [
+                {
+                    "target_sequence": "ACGTACGT",
+                    "off_target_sequence": "ACGTACGT",
+                    "mismatch_count": 0,
+                    "severity_score": 0.5,
+                }
+            ]
+        )
+
+    with pytest.raises(ValueError, match="severity_score"):
+        app.update_scoring_results(
+            [
+                {
+                    "target_sequence": "ACGTACGT",
+                    "off_target_sequence": "ACGTACGT",
+                    "mismatch_count": 0,
+                    "pam_info": "NGG",
+                    "severity_score": -0.1,
+                }
+            ]
+        )
+
+
+def test_load_demo_results_does_not_fabricate_scoring_or_workers() -> None:
+    """Verify load_demo_results never invents scoring results or Dask worker counts."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test() as pilot:
+            app.load_demo_results()
+            assert app.query_one("#scoring-results-table", DataTable).row_count == 0
+            assert app.query_one("#scoring-empty-state", Label).display is True
+            assert "Not available" in str(app.query_one("#distributed-workers", Label).render())
+
+    _run(_inner())
+
+
+def test_alignment_layout_detail_and_keyboard_navigation() -> None:
+    """Verify alignment detail view shows target/off-target comparison, mismatch positions, and row navigation."""
+    target = "GAGTCCGAGCAGAAGAAGAATGG"
+    results = [
+        {
+            "record_id": "SITE-A",
+            "start": 100,
+            "end": 123,
+            "matched_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 1,
+            "mismatch_positions": [8],
+        },
+        {
+            "record_id": "SITE-B",
+            "start": 250,
+            "end": 273,
+            "matched_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+            "mismatch_count": 3,
+            "mismatch_positions": [1, 8, 20],
+        },
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(100, 36)) as pilot:
+            app.update_alignment_results(results, target_sequence=target)
+
+            placeholder = app.query_one("#results-placeholder", Label)
+            assert placeholder.display is False
+            assert "2 site(s) loaded" in str(app.query_one("#status-alignment-results", Label).render())
+            assert "4 total" in str(app.query_one("#status-mismatch-counts", Label).render())
+
+            # Initial selection shows SITE-A
+            assert "SITE-A" in str(app.query_one("#alignment-detail-header", Label).render())
+            assert target in str(app.query_one("#alignment-target-line", Label).render())
+            assert "^" in str(app.query_one("#alignment-match-line", Label).render())
+            assert "GAGTCCGATCAGAAGAAGAATGG" in str(app.query_one("#alignment-offtarget-line", Label).render())
+            assert "[8]" in str(app.query_one("#alignment-mismatch-info", Label).render())
+
+            # Navigate to second row via keyboard
+            table = app.query_one("#alignment-results-table", DataTable)
+            table.focus()
+            await pilot.press("down")
+            await pilot.pause()
+
+            assert "SITE-B" in str(app.query_one("#alignment-detail-header", Label).render())
+            assert "[1, 8, 20]" in str(app.query_one("#alignment-mismatch-info", Label).render())
+
+            # Clear restores placeholder and resets detail view
+            app.update_alignment_results([])
+            assert placeholder.display is True
+            assert "None selected" in str(app.query_one("#alignment-detail-header", Label).render())
+
+            # Without target_sequence provided, Target stays 'Not provided' while mismatch markers still show
+            app.update_alignment_results([results[0]])
+            assert "Not provided" in str(app.query_one("#alignment-target-line", Label).render())
+            assert "^" in str(app.query_one("#alignment-match-line", Label).render())
+
+    _run(_inner())
+
+
+def test_all_week3_day1_widget_ids_unique_across_all_panels() -> None:
+    """Verify zero widget ID collisions across all 8 panels and alignment detail children."""
+    app = GeneWeaverApp()
+    all_ids: list[str] = []
+
+    def collect_ids(widget) -> None:
+        if getattr(widget, "id", None):
+            all_ids.append(widget.id)
+        for child in getattr(widget, "_pending_children", []):
+            collect_ids(child)
+        if isinstance(
+            widget,
+            (
+                ProjectStatusPanel,
+                GpuStatusPanel,
+                GpuMemoryPanel,
+                DistributedStatusPanel,
+                ProcessingInfoPanel,
+                ResultsPanel,
+                ScoringResultsPanel,
+                BenchmarkResultsPanel,
+            ),
+        ):
+            for composed_child in widget.compose():
+                collect_ids(composed_child)
+
+    for top_w in app.compose():
+        collect_ids(top_w)
+
+    assert len(all_ids) == len(set(all_ids)), f"Duplicate widget IDs detected: {all_ids}"
+    assert "distributed-status-panel" in all_ids
+    assert "scoring-results-panel" in all_ids
+    assert "alignment-detail-box" in all_ids
+
+
+@pytest.mark.parametrize("terminal_size", [(80, 24), (120, 40)])
+def test_dashboard_launches_and_renders_cleanly_across_terminal_sizes(
+    terminal_size: tuple[int, int],
+) -> None:
+    """Verify the full dashboard launches, renders all panels, and keeps unique IDs."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=terminal_size) as pilot:
+            assert app.query_one("#project-status-panel", ProjectStatusPanel) is not None
+            assert app.query_one("#gpu-status-panel", GpuStatusPanel) is not None
+            assert app.query_one("#gpu-memory-panel", GpuMemoryPanel) is not None
+            assert app.query_one("#distributed-status-panel", DistributedStatusPanel) is not None
+            assert app.query_one("#processing-info-panel", ProcessingInfoPanel) is not None
+            assert app.query_one("#results-panel", ResultsPanel) is not None
+            assert app.query_one("#scoring-results-panel", ScoringResultsPanel) is not None
+            assert app.query_one("#benchmark-results-panel", BenchmarkResultsPanel) is not None
+
+            # Verify progress indicator and bindings remain intact
+            assert app.query_one("#alignment-progress", ProgressBar).progress == 0
+            await pilot.press("d")
+            await pilot.pause()
 
     _run(_inner())

@@ -39,12 +39,14 @@ from src.dashboard import (
     DEMO_ALIGNMENT_RESULTS,
     DEMO_LABEL_TEXT,
     BenchmarkResultsPanel,
+    DistributedStatusPanel,
     GeneWeaverApp,
     GpuMemoryPanel,
     GpuStatusPanel,
     ProcessingInfoPanel,
     ProjectStatusPanel,
     ResultsPanel,
+    ScoringResultsPanel,
     format_bytes,
 )
 
@@ -876,3 +878,65 @@ def test_invalid_updates_do_not_corrupt_existing_valid_state() -> None:
     assert "Available" in str(app.query_one("#gpu-status").render())
     assert "Test NVIDIA RTX 4090" in str(app.query_one("#gpu-device").render())
     assert "24.00 GB" in str(app.query_one("#gpu-memory-total").render())
+
+
+def test_integration_week3_day1_all_new_sections_together() -> None:
+    """Verify distributed status, scoring results, and improved alignment layout integrate cleanly."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(100, 36)) as pilot:
+            # New sidebar & main panels present
+            assert app.query_one("#distributed-status-panel", DistributedStatusPanel) is not None
+            assert app.query_one("#scoring-results-panel", ScoringResultsPanel) is not None
+
+            # Update distributed processing state
+            app.update_distributed_status(
+                {
+                    "dask_available": True,
+                    "scheduler_available": True,
+                    "state": "Running",
+                    "workers": ["w1", "w2", "w3", "w4"],
+                    "running_tasks": 3,
+                    "completed_tasks": 12,
+                    "failed_tasks": 0,
+                    "scheduler_address": "tcp://10.0.0.5:8786",
+                }
+            )
+            assert "4 active (w1, w2, w3, +1 more)" in str(
+                app.query_one("#distributed-workers", Label).render()
+            )
+            assert "Running: 3 | Completed: 12 | Failed: 0" in str(
+                app.query_one("#distributed-task-counts", Label).render()
+            )
+
+            # Update alignment results with target sequence comparison
+            app.update_alignment_results(
+                SAMPLE_ALIGNMENT_BATCH_A,
+                target_sequence="ATGCGATCGATCGATCGATCAGG",
+            )
+            assert app.query_one("#alignment-results-table", DataTable).row_count == 3
+            assert "CRISPR-TARGET-001" in str(
+                app.query_one("#alignment-detail-header", Label).render()
+            )
+
+            # Update scoring results
+            app.update_scoring_results(
+                [
+                    {
+                        "target_sequence": "ATGCGATCGATCGATCGATCAGG",
+                        "off_target_sequence": "ATGCGATCGATCGATCGATCAGG",
+                        "mismatch_count": 0,
+                        "pam_info": "NGG (AGG)",
+                        "severity_score": 1.0,
+                    }
+                ]
+            )
+            assert app.query_one("#scoring-results-table", DataTable).row_count == 1
+            assert app.query_one("#scoring-empty-state", Label).display is False
+
+            # Progress and scan status remain preserved
+            app.update_scan_status("Completed")
+            app.update_scan_progress(100)
+            assert app.query_one("#alignment-progress", ProgressBar).progress == 100
+
+    _run(_inner())
