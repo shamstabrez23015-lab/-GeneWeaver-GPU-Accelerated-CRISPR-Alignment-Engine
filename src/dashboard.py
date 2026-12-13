@@ -266,10 +266,12 @@ class GpuMemoryPanel(Container):
             raise
 
 
-def detect_dask_availability() -> dict:
+def detect_dask_availability(client=None) -> dict:
     """Safely check whether Dask and Dask distributed are available in the environment.
 
-    Never connects to remote clusters or invents worker information.
+    When an active Dask ``client`` is supplied, attempts to inspect real
+    ``scheduler_info()`` without inventing worker or task metrics.
+    Never connects to remote clusters on its own or fabricates worker info.
     """
     has_dask = importlib.util.find_spec("dask") is not None
     has_distributed = importlib.util.find_spec("distributed") is not None
@@ -286,22 +288,167 @@ def detect_dask_availability() -> dict:
             "state": "Unavailable",
             "workers": None,
             "running_tasks": None,
+            "pending_tasks": None,
             "completed_tasks": None,
             "failed_tasks": None,
+            "total_tasks": None,
+            "progress": None,
             "scheduler_address": None,
             "message": f"Dask unavailable ({', '.join(missing)} not installed)",
         }
+
+    if client is not None:
+        try:
+            info = client.scheduler_info()
+            if not isinstance(info, dict):
+                raise ValueError("Invalid scheduler_info payload")
+            workers = info.get("workers")
+            address = info.get("address") or getattr(client, "scheduler", None)
+            addr_str = str(address) if address is not None else None
+            return {
+                "dask_available": True,
+                "scheduler_available": True,
+                "state": "Idle",
+                "workers": workers if isinstance(workers, (dict, list, tuple)) else None,
+                "running_tasks": None,
+                "pending_tasks": None,
+                "completed_tasks": None,
+                "failed_tasks": None,
+                "total_tasks": None,
+                "progress": None,
+                "scheduler_address": addr_str,
+                "message": "Connected to Dask scheduler",
+            }
+        except Exception as exc:
+            return {
+                "dask_available": True,
+                "scheduler_available": False,
+                "state": "Unavailable",
+                "workers": None,
+                "running_tasks": None,
+                "pending_tasks": None,
+                "completed_tasks": None,
+                "failed_tasks": None,
+                "total_tasks": None,
+                "progress": None,
+                "scheduler_address": None,
+                "message": f"Dask scheduler unavailable ({exc})",
+            }
+
     return {
         "dask_available": True,
         "scheduler_available": False,
         "state": "Idle",
         "workers": None,
         "running_tasks": None,
+        "pending_tasks": None,
         "completed_tasks": None,
         "failed_tasks": None,
+        "total_tasks": None,
+        "progress": None,
         "scheduler_address": None,
         "message": "Dask installed; no active scheduler attached",
     }
+
+
+def _summarize_dask_workers(
+    workers: list | tuple | dict | int | None,
+) -> tuple[int | None, str, str]:
+    """Summarize actual Dask worker info into (count, summary_text, details_text).
+
+    Returns (None, 'Not reported', 'Not reported') when workers is None.
+    """
+    if workers is None:
+        return None, "Not reported", "Not reported"
+
+    if isinstance(workers, int):
+        return workers, f"{workers} active", f"{workers} active worker(s) reported"
+
+    entries: list[tuple[str, str | None]] = []
+    if isinstance(workers, dict):
+        for addr, meta in workers.items():
+            if isinstance(meta, dict):
+                label = str(meta.get("name") or meta.get("id") or addr)
+                w_status = meta.get("status")
+                threads = meta.get("nthreads")
+                extra_parts = []
+                if w_status is not None:
+                    extra_parts.append(str(w_status))
+                if threads is not None and not isinstance(threads, bool):
+                    extra_parts.append(f"{threads}t")
+                detail = ", ".join(extra_parts) if extra_parts else None
+                entries.append((label, detail))
+            else:
+                entries.append((str(addr), str(meta) if meta is not None else None))
+    else:
+        for item in workers:
+            if isinstance(item, dict):
+                label = str(item.get("name") or item.get("id") or item.get("address") or "worker")
+                w_status = item.get("status")
+                threads = item.get("nthreads")
+                extra_parts = []
+                if w_status is not None:
+                    extra_parts.append(str(w_status))
+                if threads is not None and not isinstance(threads, bool):
+                    extra_parts.append(f"{threads}t")
+                detail = ", ".join(extra_parts) if extra_parts else None
+                entries.append((label, detail))
+            else:
+                entries.append((str(item), None))
+
+    count = len(entries)
+    if count == 0:
+        return 0, "0 active", "No active workers connected"
+
+    names = [name for name, _ in entries]
+    if count <= 3:
+        summary = f"{count} active ({', '.join(names)})"
+    else:
+        summary = f"{count} active ({', '.join(names[:3])}, +{count - 3} more)"
+
+    formatted_details = [
+        f"{name} ({detail})" if detail else name for name, detail in entries[:4]
+    ]
+    if count > 4:
+        formatted_details.append(f"+{count - 4} more")
+    details = ", ".join(formatted_details)
+    return count, summary, details
+
+
+def _resolve_distributed_progress(
+    progress: int | float | None,
+    completed_tasks: int | None,
+    pending_tasks: int | None,
+    running_tasks: int | None,
+    failed_tasks: int | None,
+    total_tasks: int | None,
+) -> int | None:
+    """Compute a 0-100 progress percentage only when real progress data exists."""
+    if progress is not None:
+        if (
+            isinstance(progress, bool)
+            or not isinstance(progress, (int, float))
+            or not math.isfinite(float(progress))
+            or not (0.0 <= float(progress) <= 100.0)
+        ):
+            raise ValueError(
+                f"'progress' must be a finite number between 0 and 100, got {progress!r}"
+            )
+        return int(round(float(progress)))
+
+    if total_tasks is not None:
+        if isinstance(total_tasks, bool) or not isinstance(total_tasks, int) or total_tasks < 0:
+            raise ValueError("'total_tasks' must be a non-negative integer or None.")
+        if total_tasks > 0 and completed_tasks is not None:
+            ratio = max(0.0, min(1.0, completed_tasks / total_tasks))
+            return int(round(ratio * 100))
+        return None
+
+    if completed_tasks is not None and pending_tasks is not None:
+        total = completed_tasks + pending_tasks + (running_tasks or 0) + (failed_tasks or 0)
+        if total > 0:
+            return int(round(max(0.0, min(1.0, completed_tasks / total)) * 100))
+    return None
 
 
 def _resolve_mismatch_indices(
@@ -348,16 +495,21 @@ def _build_alignment_match_line(
 
 
 class DistributedStatusPanel(Container):
-    """Sidebar panel displaying Dask distributed scheduler and worker status."""
+    """Sidebar panel displaying Dask distributed scheduler, worker, and progress status."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.border_title = "Distributed Processing"
         self._dask_status: str = "Not checked"
         self._scheduler_status: str = "Not checked"
+        self._worker_availability: str = "Not checked"
+        self._active_workers_count: str = "Not available"
         self._workers_display: str = "Not available"
+        self._worker_details_display: str = "Not available"
         self._processing_state: str = "Not started"
         self._tasks_display: str = "Not available"
+        self._pending_tasks_display: str = "Not available"
+        self._progress_display: str = "Not available"
         self._details_display: str = "Not checked"
 
         self.dask_availability_widget = Label(
@@ -370,9 +522,24 @@ class DistributedStatusPanel(Container):
             id="distributed-scheduler-status",
             classes="stat-line",
         )
+        self.worker_availability_widget = Label(
+            f"[b]Worker Availability:[/b] {self._worker_availability}",
+            id="distributed-worker-availability",
+            classes="stat-line",
+        )
+        self.active_workers_count_widget = Label(
+            f"[b]Active Workers:[/b] {self._active_workers_count}",
+            id="distributed-active-workers-count",
+            classes="stat-line",
+        )
         self.workers_widget = Label(
             f"[b]Workers:[/b] {self._workers_display}",
             id="distributed-workers",
+            classes="stat-line",
+        )
+        self.worker_details_widget = Label(
+            f"[b]Worker Details:[/b] {self._worker_details_display}",
+            id="distributed-worker-details",
             classes="stat-line",
         )
         self.processing_state_widget = Label(
@@ -385,6 +552,21 @@ class DistributedStatusPanel(Container):
             id="distributed-task-counts",
             classes="stat-line",
         )
+        self.pending_tasks_widget = Label(
+            f"[b]Pending Tasks:[/b] {self._pending_tasks_display}",
+            id="distributed-pending-tasks",
+            classes="stat-line",
+        )
+        self.distributed_progress_label = Label(
+            f"[b]Distributed Progress:[/b] {self._progress_display}",
+            id="distributed-progress-label",
+            classes="stat-line",
+        )
+        self.distributed_progress_bar = ProgressBar(
+            total=100,
+            show_eta=False,
+            id="distributed-progress-bar",
+        )
         self.status_message_widget = Label(
             f"[b]Details:[/b] {self._details_display}",
             id="distributed-status-message",
@@ -394,9 +576,15 @@ class DistributedStatusPanel(Container):
     def compose(self) -> ComposeResult:
         yield self.dask_availability_widget
         yield self.scheduler_status_widget
+        yield self.worker_availability_widget
+        yield self.active_workers_count_widget
         yield self.workers_widget
+        yield self.worker_details_widget
         yield self.processing_state_widget
         yield self.task_counts_widget
+        yield self.pending_tasks_widget
+        yield self.distributed_progress_label
+        yield self.distributed_progress_bar
         yield self.status_message_widget
 
     def update_status(
@@ -408,21 +596,75 @@ class DistributedStatusPanel(Container):
         processing_state: str,
         tasks_display: str,
         details: str,
+        worker_availability: str = "Not available",
+        active_workers_count: str = "Not available",
+        worker_details: str = "Not available",
+        pending_tasks_display: str = "Not available",
+        progress_value: int | None = None,
+        progress_display: str = "Not available",
     ) -> None:
-        """Update all distributed processing status labels."""
+        """Update all distributed processing status, worker, and progress widgets."""
         self._dask_status = dask_status
         self._scheduler_status = scheduler_status
+        self._worker_availability = worker_availability
+        self._active_workers_count = active_workers_count
         self._workers_display = workers_display
+        self._worker_details_display = worker_details
         self._processing_state = processing_state
         self._tasks_display = tasks_display
+        self._pending_tasks_display = pending_tasks_display
+        self._progress_display = progress_display
         self._details_display = details
 
         self.dask_availability_widget.update(f"[b]Dask:[/b] {dask_status}")
         self.scheduler_status_widget.update(f"[b]Scheduler:[/b] {scheduler_status}")
+        self.worker_availability_widget.update(
+            f"[b]Worker Availability:[/b] {worker_availability}"
+        )
+        self.active_workers_count_widget.update(
+            f"[b]Active Workers:[/b] {active_workers_count}"
+        )
         self.workers_widget.update(f"[b]Workers:[/b] {workers_display}")
+        self.worker_details_widget.update(f"[b]Worker Details:[/b] {worker_details}")
         self.processing_state_widget.update(f"[b]Processing State:[/b] {processing_state}")
         self.task_counts_widget.update(f"[b]Tasks:[/b] {tasks_display}")
+        self.pending_tasks_widget.update(f"[b]Pending Tasks:[/b] {pending_tasks_display}")
+        self.distributed_progress_label.update(
+            f"[b]Distributed Progress:[/b] {progress_display}"
+        )
+        self.distributed_progress_bar.update(
+            progress=progress_value if progress_value is not None else 0
+        )
         self.status_message_widget.update(f"[b]Details:[/b] {details}")
+
+    def update_progress_only(
+        self,
+        *,
+        processing_state: str,
+        tasks_display: str,
+        pending_tasks_display: str,
+        progress_value: int | None,
+        progress_display: str,
+        details: str | None = None,
+    ) -> None:
+        """Update distributed sequence processing state, task counts, and progress bar."""
+        self._processing_state = processing_state
+        self._tasks_display = tasks_display
+        self._pending_tasks_display = pending_tasks_display
+        self._progress_display = progress_display
+
+        self.processing_state_widget.update(f"[b]Processing State:[/b] {processing_state}")
+        self.task_counts_widget.update(f"[b]Tasks:[/b] {tasks_display}")
+        self.pending_tasks_widget.update(f"[b]Pending Tasks:[/b] {pending_tasks_display}")
+        self.distributed_progress_label.update(
+            f"[b]Distributed Progress:[/b] {progress_display}"
+        )
+        self.distributed_progress_bar.update(
+            progress=progress_value if progress_value is not None else 0
+        )
+        if details is not None:
+            self._details_display = details
+            self.status_message_widget.update(f"[b]Details:[/b] {details}")
 
     def query_one(self, selector, *args, **kwargs):
         """Query for a child widget with fallback for unmounted tests."""
@@ -432,9 +674,15 @@ class DistributedStatusPanel(Container):
             mapping = {
                 "#distributed-dask-availability": self.dask_availability_widget,
                 "#distributed-scheduler-status": self.scheduler_status_widget,
+                "#distributed-worker-availability": self.worker_availability_widget,
+                "#distributed-active-workers-count": self.active_workers_count_widget,
                 "#distributed-workers": self.workers_widget,
+                "#distributed-worker-details": self.worker_details_widget,
                 "#distributed-processing-state": self.processing_state_widget,
                 "#distributed-task-counts": self.task_counts_widget,
+                "#distributed-pending-tasks": self.pending_tasks_widget,
+                "#distributed-progress-label": self.distributed_progress_label,
+                "#distributed-progress-bar": self.distributed_progress_bar,
                 "#distributed-status-message": self.status_message_widget,
             }
             if selector in mapping:
@@ -710,13 +958,14 @@ class ScoringResultsPanel(Container):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.border_title = "Biological Scoring Results"
+        self._records: list[dict] = []
         self.scoring_status_widget = Label(
             "[b]Scoring Status:[/b] No scoring results available",
             id="scoring-status",
             classes="stat-line",
         )
         self.scoring_summary_widget = Label(
-            "[b]Scored Sites:[/b] 0 | [b]Max Severity:[/b] Not available",
+            "[b]Scored Sites:[/b] 0 | [b]Mismatches:[/b] -- | [b]Max Severity:[/b] Not available",
             id="scoring-summary",
             classes="stat-line",
         )
@@ -731,16 +980,54 @@ class ScoringResultsPanel(Container):
             show_cursor=True,
             cursor_type="row",
         )
+        self.scoring_detail_header_widget = Label(
+            "[b]Selected Scored Site:[/b] None selected",
+            id="scoring-detail-header",
+        )
+        self.scoring_detail_target_widget = Label(
+            "[b]Target    :[/b] Not available",
+            id="scoring-detail-target",
+        )
+        self.scoring_detail_offtarget_widget = Label(
+            "[b]Off-Target:[/b] --",
+            id="scoring-detail-offtarget",
+        )
+        self.scoring_detail_pam_mismatch_widget = Label(
+            "[b]Mismatch & PAM:[/b] Mismatches: -- | PAM: --",
+            id="scoring-detail-pam-mismatch",
+        )
+        self.scoring_detail_scores_widget = Label(
+            "[b]Calculated Scores:[/b] Not available",
+            id="scoring-detail-scores",
+        )
 
     def compose(self) -> ComposeResult:
         yield self.scoring_status_widget
         yield self.scoring_summary_widget
         yield self.scoring_empty_widget
         yield self.scoring_table
+        yield Container(
+            self.scoring_detail_header_widget,
+            self.scoring_detail_target_widget,
+            self.scoring_detail_offtarget_widget,
+            self.scoring_detail_pam_mismatch_widget,
+            self.scoring_detail_scores_widget,
+            id="scoring-detail-box",
+        )
 
     def on_mount(self) -> None:
         """Add columns to the scoring DataTable once the app context is live."""
         self.ensure_columns()
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        """Update scoring detail breakdown as the user navigates rows."""
+        if event.data_table.id == "scoring-results-table" and event.cursor_row >= 0:
+            self.show_scoring_detail(event.cursor_row)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        """Update scoring detail breakdown when a scoring row is selected."""
+        if event.data_table.id == "scoring-results-table" and event.cursor_row >= 0:
+            self.show_scoring_detail(event.cursor_row)
 
     def ensure_columns(self) -> None:
         """Ensure all five biological scoring columns exist on the table."""
@@ -748,34 +1035,137 @@ class ScoringResultsPanel(Container):
             for label, width in self._COLUMNS:
                 self.scoring_table.add_column(label, width=width)
 
+    def clear_detail_view(self) -> None:
+        """Reset the scoring detail box to its empty state."""
+        self.scoring_detail_header_widget.update(
+            "[b]Selected Scored Site:[/b] None selected"
+        )
+        self.scoring_detail_target_widget.update("[b]Target    :[/b] Not available")
+        self.scoring_detail_offtarget_widget.update("[b]Off-Target:[/b] --")
+        self.scoring_detail_pam_mismatch_widget.update(
+            "[b]Mismatch & PAM:[/b] Mismatches: -- | PAM: --"
+        )
+        self.scoring_detail_scores_widget.update(
+            "[b]Calculated Scores:[/b] Not available"
+        )
+
+    def show_scoring_detail(self, index: int) -> None:
+        """Render organized mismatch, PAM, and calculated scoring details for ``index``."""
+        if not (0 <= index < len(self._records)):
+            self.clear_detail_view()
+            return
+
+        item = self._records[index]
+        target_seq = str(item["target_sequence"])
+        offtarget_seq = str(item["off_target_sequence"])
+        mismatch_count = int(item["mismatch_count"])
+        pam_raw = item["pam_info"]
+        pam_display = str(pam_raw).strip() if pam_raw is not None and str(pam_raw).strip() else "Unavailable"
+        score_raw = item["severity_score"]
+        score_display = f"{float(score_raw):.4f}" if score_raw is not None else "Not available"
+
+        mismatch_indices = _resolve_mismatch_indices(
+            offtarget_seq,
+            mismatch_positions=item.get("mismatch_positions"),
+            target_sequence=target_seq,
+        )
+        mismatch_set = set(mismatch_indices)
+
+        site_label = item.get("record_id") or f"Site #{index + 1}"
+        self.scoring_detail_header_widget.update(
+            f"[b]Selected Scored Site:[/b] {site_label} | Severity Score: {score_display}"
+        )
+
+        target_text = Text("Target    : ", style="bold")
+        target_text.append(target_seq, style="cyan")
+        self.scoring_detail_target_widget.update(target_text)
+
+        offtarget_text = Text("Off-Target: ", style="bold")
+        offtarget_text.append_text(_format_highlighted_sequence(offtarget_seq, mismatch_set))
+        self.scoring_detail_offtarget_widget.update(offtarget_text)
+
+        pos_suffix = (
+            f" (pos: [{', '.join(str(p) for p in mismatch_indices)}])"
+            if mismatch_indices
+            else ""
+        )
+        self.scoring_detail_pam_mismatch_widget.update(
+            f"[b]Mismatch & PAM:[/b] Mismatches: {mismatch_count}{pos_suffix} | PAM: {pam_display}"
+        )
+
+        score_parts = [f"Severity: {score_display}"]
+        for key, label in (
+            ("cfd_score", "CFD"),
+            ("mit_score", "MIT"),
+            ("off_target_score", "Off-Target Score"),
+        ):
+            val = item.get(key)
+            if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
+                score_parts.append(f"{label}: {float(val):.4f}")
+        for key, label in (
+            ("severity_classification", "Classification"),
+            ("risk_level", "Risk"),
+        ):
+            val = item.get(key)
+            if val is not None and str(val).strip():
+                score_parts.append(f"{label}: {str(val).strip()}")
+
+        self.scoring_detail_scores_widget.update(
+            f"[b]Calculated Scores:[/b] {' | '.join(score_parts)}"
+        )
+
     def update_scoring(self, results: list[dict]) -> None:
-        """Populate scoring summary and DataTable, or show empty state when empty."""
+        """Populate scoring summary, DataTable, and detail box, or restore empty state."""
         self.ensure_columns()
         self.scoring_table.clear()
+        self._records = [dict(item) for item in results]
 
-        if not results:
+        if not self._records:
             self.scoring_status_widget.update(
                 "[b]Scoring Status:[/b] No scoring results available"
             )
             self.scoring_summary_widget.update(
-                "[b]Scored Sites:[/b] 0 | [b]Max Severity:[/b] Not available"
+                "[b]Scored Sites:[/b] 0 | [b]Mismatches:[/b] -- | [b]Max Severity:[/b] Not available"
             )
             self.scoring_empty_widget.display = True
+            self.clear_detail_view()
             return
 
-        scores = [float(item["severity_score"]) for item in results]
-        max_severity = max(scores)
+        mismatches = [int(item["mismatch_count"]) for item in self._records]
+        total_mm = sum(mismatches)
+        min_mm = min(mismatches)
+        max_mm = max(mismatches)
+        numeric_scores = [
+            float(item["severity_score"])
+            for item in self._records
+            if item["severity_score"] is not None
+        ]
+        max_severity_str = (
+            f"{max(numeric_scores):.4f}" if numeric_scores else "Not available"
+        )
         self.scoring_status_widget.update(
-            f"[b]Scoring Status:[/b] {len(results)} site(s) scored"
+            f"[b]Scoring Status:[/b] {len(self._records)} site(s) scored"
         )
         self.scoring_summary_widget.update(
-            f"[b]Scored Sites:[/b] {len(results)} | [b]Max Severity:[/b] {max_severity:.4f}"
+            f"[b]Scored Sites:[/b] {len(self._records)} | "
+            f"[b]Mismatches:[/b] {total_mm} total ({min_mm}-{max_mm}) | "
+            f"[b]Max Severity:[/b] {max_severity_str}"
         )
         self.scoring_empty_widget.display = False
 
-        for item in results:
+        for item in self._records:
             target_seq = str(item["target_sequence"])
             offtarget_seq = str(item["off_target_sequence"])
+            pam_raw = item["pam_info"]
+            pam_display = (
+                str(pam_raw).strip()
+                if pam_raw is not None and str(pam_raw).strip()
+                else "Unavailable"
+            )
+            score_raw = item["severity_score"]
+            score_display = (
+                f"{float(score_raw):.4f}" if score_raw is not None else "Not available"
+            )
             mismatch_indices = set(
                 _resolve_mismatch_indices(
                     offtarget_seq,
@@ -788,9 +1178,11 @@ class ScoringResultsPanel(Container):
                 target_seq,
                 formatted_offtarget,
                 str(item["mismatch_count"]),
-                str(item["pam_info"]),
-                f"{float(item['severity_score']):.4f}",
+                pam_display,
+                score_display,
             )
+
+        self.show_scoring_detail(0)
 
     def query_one(self, selector, *args, **kwargs):
         """Query for a child widget with fallback for unmounted tests."""
@@ -802,6 +1194,11 @@ class ScoringResultsPanel(Container):
                 "#scoring-summary": self.scoring_summary_widget,
                 "#scoring-empty-state": self.scoring_empty_widget,
                 "#scoring-results-table": self.scoring_table,
+                "#scoring-detail-header": self.scoring_detail_header_widget,
+                "#scoring-detail-target": self.scoring_detail_target_widget,
+                "#scoring-detail-offtarget": self.scoring_detail_offtarget_widget,
+                "#scoring-detail-pam-mismatch": self.scoring_detail_pam_mismatch_widget,
+                "#scoring-detail-scores": self.scoring_detail_scores_widget,
             }
             if selector in mapping:
                 return mapping[selector]
@@ -1006,10 +1403,11 @@ class GeneWeaverApp(App):
     }
 
     #alignment-progress,
-    #alignment-progress-bar {
+    #alignment-progress-bar,
+    #distributed-progress-bar {
         width: 100%;
         margin-top: 0;
-        margin-bottom: 0;
+        margin-bottom: 1;
     }
 
     .results-empty {
@@ -1034,7 +1432,8 @@ class GeneWeaverApp(App):
         margin-top: 1;
     }
 
-    #alignment-detail-box {
+    #alignment-detail-box,
+    #scoring-detail-box {
         width: 100%;
         height: auto;
         border: tall $primary-background-lighten-2;
@@ -1064,6 +1463,9 @@ class GeneWeaverApp(App):
         self.distributed_state: str = "Not started"
         self.dask_available: bool = False
         self.scheduler_available: bool = False
+        self.active_worker_count: int | None = None
+        self.worker_availability: str = "Not checked"
+        self.distributed_progress: int | None = None
         self._distributed_manually_updated: bool = False
         self.scoring_results: list[dict] = []
         self.project_status_panel = ProjectStatusPanel(id="project-status-panel")
@@ -1165,9 +1567,15 @@ class GeneWeaverApp(App):
             if selector in (
                 "#distributed-dask-availability",
                 "#distributed-scheduler-status",
+                "#distributed-worker-availability",
+                "#distributed-active-workers-count",
                 "#distributed-workers",
+                "#distributed-worker-details",
                 "#distributed-processing-state",
                 "#distributed-task-counts",
+                "#distributed-pending-tasks",
+                "#distributed-progress-label",
+                "#distributed-progress-bar",
                 "#distributed-status-message",
             ) and hasattr(self, "distributed_status_panel"):
                 return self.distributed_status_panel.query_one(selector, *args, **kwargs)
@@ -1189,6 +1597,11 @@ class GeneWeaverApp(App):
                 "#scoring-summary",
                 "#scoring-empty-state",
                 "#scoring-results-table",
+                "#scoring-detail-header",
+                "#scoring-detail-target",
+                "#scoring-detail-offtarget",
+                "#scoring-detail-pam-mismatch",
+                "#scoring-detail-scores",
             ) and hasattr(self, "scoring_results_panel"):
                 return self.scoring_results_panel.query_one(selector, *args, **kwargs)
             if selector == "#benchmark-results-panel" and hasattr(self, "benchmark_results_panel"):
@@ -1452,11 +1865,69 @@ class GeneWeaverApp(App):
 
         self.results_panel.set_alignment_records(results, target_sequence=target_sequence)
 
-    def refresh_distributed_status(self) -> dict:
+    def refresh_distributed_status(self, client=None) -> dict:
         """Detect Dask availability in the current environment and update the panel."""
-        info = detect_dask_availability()
+        info = detect_dask_availability(client=client)
         self.update_distributed_status(info)
         return info
+
+    def _format_distributed_task_and_progress(
+        self,
+        *,
+        running_tasks: int | None,
+        pending_tasks: int | None,
+        completed_tasks: int | None,
+        failed_tasks: int | None,
+        total_tasks: int | None,
+        progress: int | float | None,
+    ) -> tuple[str, str, int | None, str]:
+        """Validate task/progress inputs and format display strings safely."""
+        for key, val in (
+            ("running_tasks", running_tasks),
+            ("pending_tasks", pending_tasks),
+            ("completed_tasks", completed_tasks),
+            ("failed_tasks", failed_tasks),
+        ):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    raise ValueError(f"'{key}' must be a non-negative integer or None.")
+
+        resolved_progress = _resolve_distributed_progress(
+            progress=progress,
+            completed_tasks=completed_tasks,
+            pending_tasks=pending_tasks,
+            running_tasks=running_tasks,
+            failed_tasks=failed_tasks,
+            total_tasks=total_tasks,
+        )
+
+        if running_tasks is None and completed_tasks is None and failed_tasks is None:
+            tasks_text = "Not available"
+        else:
+            r_str = str(running_tasks) if running_tasks is not None else "-"
+            c_str = str(completed_tasks) if completed_tasks is not None else "-"
+            f_str = str(failed_tasks) if failed_tasks is not None else "-"
+            tasks_text = f"Running: {r_str} | Completed: {c_str} | Failed: {f_str}"
+
+        pending_text = str(pending_tasks) if pending_tasks is not None else "Not available"
+
+        if resolved_progress is None:
+            progress_text = "Not available"
+        else:
+            inferred_total = total_tasks
+            if inferred_total is None and completed_tasks is not None and pending_tasks is not None:
+                inferred_total = (
+                    completed_tasks
+                    + pending_tasks
+                    + (running_tasks or 0)
+                    + (failed_tasks or 0)
+                )
+            if inferred_total is not None and inferred_total > 0 and completed_tasks is not None:
+                progress_text = f"{resolved_progress}% ({completed_tasks}/{inferred_total} tasks)"
+            else:
+                progress_text = f"{resolved_progress}%"
+
+        return tasks_text, pending_text, resolved_progress, progress_text
 
     def update_distributed_status(self, status: dict) -> None:
         """Update the distributed processing status panel from a scheduler status dict.
@@ -1467,10 +1938,14 @@ class GeneWeaverApp(App):
             - state               : str  — one of SUPPORTED_DISTRIBUTED_STATES
 
         Optional keys:
-            - workers             : list[str] | int | None (must be None/empty/0 if unavailable)
+            - workers             : list[str] | list[dict] | dict | int | None
+                                    (must be None/empty/0 if unavailable)
             - running_tasks       : int | None
+            - pending_tasks       : int | None
             - completed_tasks     : int | None
             - failed_tasks        : int | None
+            - total_tasks         : int | None
+            - progress            : int | float | None (0..100)
             - scheduler_address   : str | None
             - message             : str | None
         """
@@ -1511,23 +1986,26 @@ class GeneWeaverApp(App):
                     raise ValueError(
                         "Cannot report active workers when Dask or scheduler is unavailable."
                     )
-            elif isinstance(workers, (list, tuple)):
+            elif isinstance(workers, (list, tuple, dict)):
                 if (not dask_available or not scheduler_available) and len(workers) > 0:
                     raise ValueError(
                         "Cannot report worker entries when Dask or scheduler is unavailable."
                     )
             else:
                 raise ValueError(
-                    f"'workers' must be a list/tuple, int, or None, got {type(workers).__name__!r}"
+                    f"'workers' must be a list/tuple/dict, int, or None, got {type(workers).__name__!r}"
                 )
 
-        task_values: dict[str, int | None] = {}
-        for key in ("running_tasks", "completed_tasks", "failed_tasks"):
-            val = status.get(key)
-            if val is not None:
-                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                    raise ValueError(f"'{key}' must be a non-negative integer or None.")
-            task_values[key] = val
+        tasks_text, pending_text, resolved_progress, progress_text = (
+            self._format_distributed_task_and_progress(
+                running_tasks=status.get("running_tasks"),
+                pending_tasks=status.get("pending_tasks"),
+                completed_tasks=status.get("completed_tasks"),
+                failed_tasks=status.get("failed_tasks"),
+                total_tasks=status.get("total_tasks"),
+                progress=status.get("progress"),
+            )
+        )
 
         scheduler_address = status.get("scheduler_address")
         message = status.get("message")
@@ -1535,32 +2013,27 @@ class GeneWeaverApp(App):
         dask_text = "Available" if dask_available else "Unavailable"
         if not dask_available or not scheduler_available:
             scheduler_text = "Unavailable"
+            worker_availability = "Unavailable"
+            active_workers_count: int | None = None
+            active_workers_str = "Not available"
             workers_text = "Not available"
+            worker_details_text = "Not available"
         else:
             scheduler_text = (
                 f"Available ({scheduler_address})" if scheduler_address else "Available"
             )
-            if workers is None:
-                workers_text = "Not reported"
-            elif isinstance(workers, int):
-                workers_text = f"{workers} active"
+            active_workers_count, workers_text, worker_details_text = _summarize_dask_workers(
+                workers
+            )
+            if active_workers_count is None:
+                worker_availability = "Not reported"
+                active_workers_str = "Not reported"
+            elif active_workers_count > 0:
+                worker_availability = "Available"
+                active_workers_str = str(active_workers_count)
             else:
-                worker_names = [str(w) for w in workers]
-                if not worker_names:
-                    workers_text = "0 active"
-                elif len(worker_names) <= 3:
-                    workers_text = f"{len(worker_names)} active ({', '.join(worker_names)})"
-                else:
-                    preview = ", ".join(worker_names[:3])
-                    workers_text = f"{len(worker_names)} active ({preview}, +{len(worker_names) - 3} more)"
-
-        if all(v is None for v in task_values.values()):
-            tasks_text = "Not available"
-        else:
-            r_str = str(task_values["running_tasks"]) if task_values["running_tasks"] is not None else "-"
-            c_str = str(task_values["completed_tasks"]) if task_values["completed_tasks"] is not None else "-"
-            f_str = str(task_values["failed_tasks"]) if task_values["failed_tasks"] is not None else "-"
-            tasks_text = f"Running: {r_str} | Completed: {c_str} | Failed: {f_str}"
+                worker_availability = "Unavailable"
+                active_workers_str = "0"
 
         if message is not None and str(message).strip():
             details_text = str(message).strip()
@@ -1575,13 +2048,70 @@ class GeneWeaverApp(App):
         self.dask_available = dask_available
         self.scheduler_available = scheduler_available
         self.distributed_state = state
+        self.active_worker_count = active_workers_count
+        self.worker_availability = worker_availability
+        self.distributed_progress = resolved_progress
 
         self.distributed_status_panel.update_status(
             dask_status=dask_text,
             scheduler_status=scheduler_text,
+            worker_availability=worker_availability,
+            active_workers_count=active_workers_str,
             workers_display=workers_text,
+            worker_details=worker_details_text,
             processing_state=state,
             tasks_display=tasks_text,
+            pending_tasks_display=pending_text,
+            progress_value=resolved_progress,
+            progress_display=progress_text,
+            details=details_text,
+        )
+
+    def update_distributed_progress(
+        self,
+        completed_tasks: int | None = None,
+        pending_tasks: int | None = None,
+        running_tasks: int | None = None,
+        failed_tasks: int | None = None,
+        total_tasks: int | None = None,
+        progress: int | float | None = None,
+        state: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        """Incrementally update distributed sequence processing progress and task counts.
+
+        Preserves existing Dask/scheduler/worker state while advancing progress.
+        Handles missing progress values safely by displaying 'Not available'.
+        """
+        target_state = self.distributed_state if state is None else state
+        if not isinstance(target_state, str) or target_state not in self.SUPPORTED_DISTRIBUTED_STATES:
+            raise ValueError(
+                f"Unsupported distributed state: {target_state!r}. "
+                f"Supported states: {', '.join(sorted(self.SUPPORTED_DISTRIBUTED_STATES))}"
+            )
+
+        tasks_text, pending_text, resolved_progress, progress_text = (
+            self._format_distributed_task_and_progress(
+                running_tasks=running_tasks,
+                pending_tasks=pending_tasks,
+                completed_tasks=completed_tasks,
+                failed_tasks=failed_tasks,
+                total_tasks=total_tasks,
+                progress=progress,
+            )
+        )
+
+        self._distributed_manually_updated = True
+        self.distributed_state = target_state
+        self.distributed_progress = resolved_progress
+
+        details_text = str(message).strip() if message is not None and str(message).strip() else None
+        self.distributed_status_panel.update_progress_only(
+            processing_state=target_state,
+            tasks_display=tasks_text,
+            pending_tasks_display=pending_text,
+            progress_value=resolved_progress,
+            progress_display=progress_text,
             details=details_text,
         )
 
@@ -1592,8 +2122,12 @@ class GeneWeaverApp(App):
             - target_sequence     : str — target CRISPR sequence
             - off_target_sequence : str — candidate off-target sequence
             - mismatch_count      : int — number of mismatches (>= 0)
-            - pam_info            : str — PAM sequence or classification (e.g. 'NGG')
-            - severity_score      : int | float — biological severity/off-target score (>= 0)
+            - pam_info            : str | None — PAM sequence or classification (e.g. 'NGG')
+            - severity_score      : int | float | None — calculated severity score (>= 0)
+
+        Optional scoring fields (displayed verbatim only when supplied):
+            - cfd_score, mit_score, off_target_score, severity_classification,
+              risk_level, mismatch_positions, record_id
 
         Passing an empty list clears the scoring table and restores the empty state.
         """
@@ -1629,9 +2163,9 @@ class GeneWeaverApp(App):
                 raise ValueError(
                     f"Scoring result at index {idx} 'mismatch_count' must be a non-negative integer."
                 )
-            if not isinstance(pam_info, str) or not pam_info.strip():
+            if pam_info is not None and (not isinstance(pam_info, str) or not pam_info.strip()):
                 raise ValueError(f"Scoring result at index {idx} has invalid 'pam_info'.")
-            if (
+            if severity_score is not None and (
                 isinstance(severity_score, bool)
                 or not isinstance(severity_score, (int, float))
                 or not math.isfinite(float(severity_score))

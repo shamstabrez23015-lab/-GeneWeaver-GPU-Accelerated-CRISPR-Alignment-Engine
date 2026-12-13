@@ -2892,3 +2892,295 @@ def test_dashboard_launches_and_renders_cleanly_across_terminal_sizes(
             await pilot.pause()
 
     _run(_inner())
+
+
+# =============================================================================
+# Week 3 Day 2 Tests: Worker Info, Distributed Progress, Biological Scoring
+# =============================================================================
+
+
+def test_dask_worker_availability_count_and_details_display() -> None:
+    """Verify worker availability, active worker count, and worker metadata render accurately."""
+    app = GeneWeaverApp()
+    app.update_distributed_status(
+        {
+            "dask_available": True,
+            "scheduler_available": True,
+            "state": "Running",
+            "workers": {
+                "tcp://10.0.0.1:4001": {"name": "gpu-worker-1", "status": "running", "nthreads": 4},
+                "tcp://10.0.0.2:4002": {"name": "gpu-worker-2", "status": "idle", "nthreads": 2},
+            },
+            "scheduler_address": "tcp://10.0.0.1:8786",
+        }
+    )
+
+    assert app.active_worker_count == 2
+    assert app.worker_availability == "Available"
+    assert "Available" in str(app.query_one("#distributed-worker-availability").render())
+    assert "2" in str(app.query_one("#distributed-active-workers-count").render())
+    details = str(app.query_one("#distributed-worker-details").render())
+    assert "gpu-worker-1 (running, 4t)" in details
+    assert "gpu-worker-2 (idle, 2t)" in details
+
+
+def test_dask_zero_workers_and_unavailable_scheduler_handled_gracefully() -> None:
+    """Verify 0 active workers and unavailable Dask scheduler show no fake worker data."""
+    app = GeneWeaverApp()
+    app.update_distributed_status(
+        {
+            "dask_available": True,
+            "scheduler_available": True,
+            "state": "Idle",
+            "workers": [],
+        }
+    )
+    assert app.active_worker_count == 0
+    assert app.worker_availability == "Unavailable"
+    assert "Unavailable" in str(app.query_one("#distributed-worker-availability").render())
+    assert "0" in str(app.query_one("#distributed-active-workers-count").render())
+    assert "No active workers connected" in str(
+        app.query_one("#distributed-worker-details").render()
+    )
+
+    # Transition to unavailable scheduler
+    app.update_distributed_status(
+        {
+            "dask_available": False,
+            "scheduler_available": False,
+            "state": "Unavailable",
+        }
+    )
+    assert app.active_worker_count is None
+    assert app.worker_availability == "Unavailable"
+    assert "Not available" in str(app.query_one("#distributed-active-workers-count").render())
+    assert "Not available" in str(app.query_one("#distributed-workers").render())
+    assert "Not available" in str(app.query_one("#distributed-worker-details").render())
+
+
+def test_detect_dask_availability_with_mock_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify detect_dask_availability inspects a supplied Dask client and handles errors."""
+    monkeypatch.setattr("src.dashboard.importlib.util.find_spec", lambda name: object())
+
+    class _GoodClient:
+        def scheduler_info(self):
+            return {
+                "address": "tcp://127.0.0.1:8786",
+                "workers": {"w1": {"name": "worker-1", "nthreads": 8}},
+            }
+
+    info = detect_dask_availability(client=_GoodClient())
+    assert info["dask_available"] is True
+    assert info["scheduler_available"] is True
+    assert info["scheduler_address"] == "tcp://127.0.0.1:8786"
+    assert "w1" in info["workers"]
+
+    class _BrokenClient:
+        def scheduler_info(self):
+            raise RuntimeError("connection refused")
+
+    err_info = detect_dask_availability(client=_BrokenClient())
+    assert err_info["dask_available"] is True
+    assert err_info["scheduler_available"] is False
+    assert err_info["state"] == "Unavailable"
+    assert err_info["workers"] is None
+
+
+def test_distributed_sequence_processing_progress_updates() -> None:
+    """Verify distributed progress bar, pending/completed counts, and state transitions advance."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test() as pilot:
+            pb = app.query_one("#distributed-progress-bar", ProgressBar)
+            prog_lbl = app.query_one("#distributed-progress-label", Label)
+            pending_lbl = app.query_one("#distributed-pending-tasks", Label)
+            tasks_lbl = app.query_one("#distributed-task-counts", Label)
+            state_lbl = app.query_one("#distributed-processing-state", Label)
+
+            # Initially missing progress
+            assert pb.progress == 0
+            assert "Not available" in str(prog_lbl.render())
+            assert "Not available" in str(pending_lbl.render())
+
+            # Advance through Running (1/4 completed -> 25%)
+            app.update_distributed_progress(
+                completed_tasks=1,
+                pending_tasks=2,
+                running_tasks=1,
+                failed_tasks=0,
+                total_tasks=4,
+                state="Running",
+            )
+            assert app.distributed_progress == 25
+            assert pb.progress == 25
+            assert "25% (1/4 tasks)" in str(prog_lbl.render())
+            assert "2" in str(pending_lbl.render())
+            assert "Running: 1 | Completed: 1 | Failed: 0" in str(tasks_lbl.render())
+            assert "Running" in str(state_lbl.render())
+
+            # Advance to 75% (3/4 completed)
+            app.update_distributed_progress(
+                completed_tasks=3,
+                pending_tasks=0,
+                running_tasks=1,
+                failed_tasks=0,
+                total_tasks=4,
+                state="Running",
+            )
+            assert pb.progress == 75
+            assert "75% (3/4 tasks)" in str(prog_lbl.render())
+            assert "0" in str(pending_lbl.render())
+
+            # Completed (4/4 -> 100%)
+            app.update_distributed_progress(
+                completed_tasks=4,
+                pending_tasks=0,
+                running_tasks=0,
+                failed_tasks=0,
+                total_tasks=4,
+                state="Completed",
+            )
+            assert pb.progress == 100
+            assert "100% (4/4 tasks)" in str(prog_lbl.render())
+            assert "Completed" in str(state_lbl.render())
+
+            # Failed state
+            app.update_distributed_progress(
+                completed_tasks=2,
+                pending_tasks=0,
+                running_tasks=0,
+                failed_tasks=2,
+                total_tasks=4,
+                state="Failed",
+            )
+            assert "Failed" in str(state_lbl.render())
+            assert "Failed: 2" in str(tasks_lbl.render())
+
+    _run(_inner())
+
+
+def test_distributed_progress_handles_missing_information_safely() -> None:
+    """Verify missing distributed progress/task fields render 'Not available' without error."""
+    app = GeneWeaverApp()
+    app.update_distributed_progress(state="Running")
+    assert app.distributed_progress is None
+    assert "Not available" in str(app.query_one("#distributed-progress-label").render())
+    assert "Not available" in str(app.query_one("#distributed-pending-tasks").render())
+    assert "Not available" in str(app.query_one("#distributed-task-counts").render())
+    assert app.query_one("#distributed-progress-bar", ProgressBar).progress == 0
+
+    with pytest.raises(ValueError, match="progress"):
+        app.update_distributed_progress(progress=150)
+
+    with pytest.raises(ValueError, match="pending_tasks"):
+        app.update_distributed_progress(pending_tasks=-1)
+
+
+def test_scoring_detail_view_values_pam_and_no_invented_classification() -> None:
+    """Verify scoring detail view displays mismatch counts, PAM, supplied scores, and invents nothing."""
+    sample_scores = [
+        {
+            "record_id": "OFF-001",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 1,
+            "mismatch_positions": [8],
+            "pam_info": "NGG (TGG)",
+            "severity_score": 0.65,
+            "cfd_score": 0.712,
+        },
+        {
+            "record_id": "OFF-002",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GCGTCCGATCAGAAGAAGAANAG",
+            "mismatch_count": 3,
+            "pam_info": None,
+            "severity_score": None,
+        },
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(110, 40)) as pilot:
+            app.update_scoring_results(sample_scores)
+
+            # Row 0 detail view
+            assert "OFF-001" in str(app.query_one("#scoring-detail-header", Label).render())
+            pam_mm_text = str(app.query_one("#scoring-detail-pam-mismatch", Label).render())
+            assert "Mismatches: 1" in pam_mm_text
+            assert "[8]" in pam_mm_text
+            assert "PAM: NGG (TGG)" in pam_mm_text
+
+            scores_text = str(app.query_one("#scoring-detail-scores", Label).render())
+            assert "Severity: 0.6500" in scores_text
+            assert "CFD: 0.7120" in scores_text
+            assert "Classification:" not in scores_text
+            assert "Risk:" not in scores_text
+
+            # Navigate to row 1 with missing PAM and None score
+            scoring_table = app.query_one("#scoring-results-table", DataTable)
+            scoring_table.focus()
+            await pilot.press("down")
+            await pilot.pause()
+
+            assert "OFF-002" in str(app.query_one("#scoring-detail-header", Label).render())
+            assert "PAM: Unavailable" in str(
+                app.query_one("#scoring-detail-pam-mismatch", Label).render()
+            )
+            assert "Severity: Not available" in str(
+                app.query_one("#scoring-detail-scores", Label).render()
+            )
+
+            # Clearing restores empty state and resets detail view
+            app.clear_scoring_results()
+            assert app.query_one("#scoring-empty-state", Label).display is True
+            assert "None selected" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+
+    _run(_inner())
+
+
+def test_all_week3_day2_widget_ids_unique() -> None:
+    """Verify zero widget ID collisions across all panels including Day 2 widgets."""
+    app = GeneWeaverApp()
+    all_ids: list[str] = []
+
+    def collect_ids(widget) -> None:
+        if getattr(widget, "id", None):
+            all_ids.append(widget.id)
+        for child in getattr(widget, "_pending_children", []):
+            collect_ids(child)
+        if isinstance(
+            widget,
+            (
+                ProjectStatusPanel,
+                GpuStatusPanel,
+                GpuMemoryPanel,
+                DistributedStatusPanel,
+                ProcessingInfoPanel,
+                ResultsPanel,
+                ScoringResultsPanel,
+                BenchmarkResultsPanel,
+            ),
+        ):
+            for composed_child in widget.compose():
+                collect_ids(composed_child)
+
+    for top_w in app.compose():
+        collect_ids(top_w)
+
+    assert len(all_ids) == len(set(all_ids)), f"Duplicate widget IDs detected: {all_ids}"
+    for expected_id in (
+        "distributed-worker-availability",
+        "distributed-active-workers-count",
+        "distributed-worker-details",
+        "distributed-pending-tasks",
+        "distributed-progress-label",
+        "distributed-progress-bar",
+        "scoring-detail-box",
+        "scoring-detail-header",
+        "scoring-detail-pam-mismatch",
+        "scoring-detail-scores",
+    ):
+        assert expected_id in all_ids

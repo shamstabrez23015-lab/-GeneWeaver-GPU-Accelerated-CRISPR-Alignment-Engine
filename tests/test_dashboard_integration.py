@@ -940,3 +940,83 @@ def test_integration_week3_day1_all_new_sections_together() -> None:
             assert app.query_one("#alignment-progress", ProgressBar).progress == 100
 
     _run(_inner())
+
+
+def test_integration_week3_day2_workers_progress_and_scoring_workflow() -> None:
+    """Verify Day 2 worker display, distributed progress indicator, and biological scoring work together."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(110, 40)) as pilot:
+            # 1. Start with unavailable Dask and empty scoring
+            assert "Unavailable" in str(
+                app.query_one("#distributed-dask-availability", Label).render()
+            )
+            assert app.query_one("#scoring-empty-state", Label).display is True
+
+            # 2. Connect scheduler with active worker metadata
+            app.update_distributed_status(
+                {
+                    "dask_available": True,
+                    "scheduler_available": True,
+                    "state": "Running",
+                    "workers": [
+                        {"name": "dask-gpu-1", "status": "running", "nthreads": 4},
+                        {"name": "dask-gpu-2", "status": "running", "nthreads": 4},
+                    ],
+                    "running_tasks": 2,
+                    "pending_tasks": 6,
+                    "completed_tasks": 2,
+                    "failed_tasks": 0,
+                    "total_tasks": 10,
+                    "scheduler_address": "tcp://127.0.0.1:8786",
+                }
+            )
+            assert "Available" in str(
+                app.query_one("#distributed-worker-availability", Label).render()
+            )
+            assert "2" in str(
+                app.query_one("#distributed-active-workers-count", Label).render()
+            )
+            assert app.query_one("#distributed-progress-bar", ProgressBar).progress == 20
+            assert "20% (2/10 tasks)" in str(
+                app.query_one("#distributed-progress-label", Label).render()
+            )
+
+            # 3. Advance distributed progress to completion
+            app.update_distributed_progress(
+                completed_tasks=10,
+                pending_tasks=0,
+                running_tasks=0,
+                failed_tasks=0,
+                total_tasks=10,
+                state="Completed",
+            )
+            assert app.query_one("#distributed-progress-bar", ProgressBar).progress == 100
+            assert "Completed" in str(
+                app.query_one("#distributed-processing-state", Label).render()
+            )
+
+            # 4. Populate biological scoring results
+            app.update_scoring_results(
+                [
+                    {
+                        "record_id": "SITE-1",
+                        "target_sequence": "ATGCGATCGATCGATCGATCAGG",
+                        "off_target_sequence": "ATGCGTTCGATCGATCGATCAGG",
+                        "mismatch_count": 1,
+                        "mismatch_positions": [5],
+                        "pam_info": "NGG (AGG)",
+                        "severity_score": 0.54,
+                        "cfd_score": 0.61,
+                    }
+                ]
+            )
+            assert app.query_one("#scoring-empty-state", Label).display is False
+            assert "Mismatches: 1" in str(
+                app.query_one("#scoring-detail-pam-mismatch", Label).render()
+            )
+            assert "CFD: 0.6100" in str(
+                app.query_one("#scoring-detail-scores", Label).render()
+            )
+
+    _run(_inner())
