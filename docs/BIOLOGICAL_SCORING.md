@@ -79,3 +79,45 @@
   sequences cannot appear identical.
 - Exposes `mismatch_ratio`, `identity_fraction`, `lengths_equal`, `length_difference`,
   and `overlap_mismatch_count` for future severity ranking in later Week 3 days.
+
+---
+
+## 4. Week 3, Day 2 Scoring Extensions
+
+### PAM Proximity Scoring (`score_pam_proximity`)
+
+- Converts Day 1 PAM identification/position metrics (`distance_bp`, `pam_position`,
+  `expected_pam_position`, or `calculate_pam_proximity` output) into a reusable
+  `pam_score` in `[0.0, 1.0]`:
+  $$\text{pam\_score} = \text{pattern\_weight} \times \frac{1}{1 + \text{decay\_rate} \cdot \text{distance\_bp}}$$
+- Supports configurable `pam_sequence` (default `"NGG"` with weight `1.0`) or
+  weighted pattern dictionaries `pam_pattern_weights` (e.g., `{"NGG": 1.0, "NAG": 0.25}`),
+  selecting the highest-scoring matching pattern.
+- Missing, truncated, out-of-bounds, negative-position, or invalid PAM inputs never raise
+  unhandled errors; they return `pam_score = 0.0`, `pam_valid = False`, and an explicit
+  `pam_status`.
+
+### Weighted Mismatch Scoring (`score_weighted_mismatches`)
+
+- Kept strictly separate from raw mismatch counting (`count_mismatches`), reusing Day 1
+  outputs directly (`mismatch_analysis`, sequences, or `AlignmentMatch`).
+- Assigns higher penalty weights to PAM-proximal **seed** mismatches (`seed_weight = 1.0`
+  within `seed_region_length = 12` nt) than PAM-distal mismatches (`distal_weight = 0.4`),
+  plus optional linear distance scaling (`1.0` adjacent to PAM to `0.5` at the distal end)
+  and optional explicit `position_weights` overrides.
+- Produces:
+  - `weighted_mismatch_penalty` (`>= 0.0`): sum of mismatch weights (higher = heavier disruption).
+  - `weighted_mismatch_score` (`[0.0, 1.0]`): `1.0 - normalized_penalty` (`1.0` = zero mismatches).
+
+### Off-Target Severity Ranking (`calculate_severity_score`, `rank_off_targets`)
+
+- **Risk Direction Convention**: **Higher `severity_score` values (closer to `1.0`)
+  represent GREATER potential off-target risk**; lower values (closer to `0.0`) represent
+  lower potential risk. `rank = 1` corresponds to the highest-risk candidate when sorting
+  with `descending=True` (default).
+- Default weighted combination:
+  $$\text{severity\_score} = 0.55 \times \text{pam\_score} + 0.45 \times \text{weighted\_mismatch\_score}$$
+  (configurable via `pam_weight` and `mismatch_weight`, normalized automatically).
+- Missing or non-finite scoring fields in candidate dictionaries are handled safely
+  (defaulting conservatively to `0.0` and recorded in `missing_scoring_fields`) without
+  crashing or fabricating biological risk predictions.
