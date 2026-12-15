@@ -24,6 +24,7 @@ from src.dashboard import (
     ScoringResultsPanel,
     detect_dask_availability,
     format_bytes,
+    rank_scoring_results,
 )
 
 
@@ -3184,3 +3185,558 @@ def test_all_week3_day2_widget_ids_unique() -> None:
         "scoring-detail-scores",
     ):
         assert expected_id in all_ids
+
+
+# =============================================================================
+# Week 3 Day 3 Tests: Off-Target Ranking, Candidate Details, Status & Errors
+# =============================================================================
+
+
+def test_rank_scoring_results_orders_by_score_and_tiebreaks_by_mismatches() -> None:
+    """Verify ranking sorts descending by score, ascending by mismatches on ties, and unscored last."""
+    candidates = [
+        {
+            "record_id": "LOW-SCORE",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+            "mismatch_count": 3,
+            "pam_info": "NGG (GGG)",
+            "severity_score": 0.15,
+        },
+        {
+            "record_id": "UNSCORED",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGAGCAGAAGAAGAANAG",
+            "mismatch_count": 1,
+            "pam_info": None,
+            "severity_score": None,
+        },
+        {
+            "record_id": "TIE-MORE-MM",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 2,
+            "pam_info": "NGG (TGG)",
+            "severity_score": 0.75,
+        },
+        {
+            "record_id": "TIE-FEWER-MM",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 1,
+            "pam_info": "NGG (TGG)",
+            "severity_score": 0.75,
+        },
+    ]
+
+    ranked = rank_scoring_results(candidates)
+    assert [r["record_id"] for r in ranked] == [
+        "TIE-FEWER-MM",
+        "TIE-MORE-MM",
+        "LOW-SCORE",
+        "UNSCORED",
+    ]
+    assert ranked[0]["_display_rank"] == 1
+    assert ranked[1]["_display_rank"] == 2
+    assert ranked[2]["_display_rank"] == 3
+    assert ranked[3]["_display_rank"] is None
+
+
+def test_offtarget_ranking_display_and_navigation_in_running_app() -> None:
+    """Verify ranked leaderboard, sorted DataTable, and candidate detail updates in live app."""
+    unsorted_scores = [
+        {
+            "record_id": "CAND-LOW",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+            "mismatch_count": 3,
+            "mismatch_positions": [1, 8, 20],
+            "pam_info": "NGG (GGG)",
+            "severity_score": 0.21,
+        },
+        {
+            "record_id": "CAND-TOP",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 1,
+            "mismatch_positions": [8],
+            "pam_info": "NGG (TGG)",
+            "pam_valid": True,
+            "pam_score": 1.0,
+            "severity_score": 0.89,
+            "cfd_score": 0.91,
+            "start": 10500,
+            "end": 10523,
+            "strand": "+",
+        },
+        {
+            "record_id": "CAND-MID",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAGAGG",
+            "mismatch_count": 2,
+            "mismatch_positions": [8, 19],
+            "pam_info": "NAG (AGG)",
+            "pam_valid": False,
+            "severity_score": 0.45,
+        },
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(110, 42)) as pilot:
+            app.update_scoring_results(unsorted_scores)
+
+            # Ranking leaderboard displays #1 CAND-TOP before #2 CAND-MID and #3 CAND-LOW
+            ranking_header = str(app.query_one("#scoring-ranking-header", Label).render())
+            ranking_list = str(app.query_one("#scoring-ranking-list", Label).render())
+            assert "Top 3 of 3" in ranking_header
+            assert "#1 CAND-TOP" in ranking_list
+            assert "#2 CAND-MID" in ranking_list
+            assert "#3 CAND-LOW" in ranking_list
+            assert ranking_list.index("#1 CAND-TOP") < ranking_list.index("#2 CAND-MID")
+            assert ranking_list.index("#2 CAND-MID") < ranking_list.index("#3 CAND-LOW")
+
+            # Table rows are sorted in ranked order
+            table = app.query_one("#scoring-results-table", DataTable)
+            row_keys = list(table.rows.keys())
+            assert len(row_keys) == 3
+            row0_cells = [str(table.get_cell(row_keys[0], c)) for c in table.columns]
+            row1_cells = [str(table.get_cell(row_keys[1], c)) for c in table.columns]
+            row2_cells = [str(table.get_cell(row_keys[2], c)) for c in table.columns]
+            assert "0.8900" in row0_cells
+            assert "0.4500" in row1_cells
+            assert "0.2100" in row2_cells
+
+            # Candidate detail view shows Rank #1, coordinates, alignment, mismatch positions, PAM, and scores
+            header_txt = str(app.query_one("#scoring-detail-header", Label).render())
+            align_txt = str(app.query_one("#scoring-detail-alignment", Label).render())
+            pam_mm_txt = str(app.query_one("#scoring-detail-pam-mismatch", Label).render())
+            scores_txt = str(app.query_one("#scoring-detail-scores", Label).render())
+
+            assert "Rank #1 of 3" in header_txt
+            assert "CAND-TOP" in header_txt
+            assert "10500..10523" in header_txt
+            assert "^" in align_txt
+            assert "Mismatches: 1" in pam_mm_txt
+            assert "[8]" in pam_mm_txt
+            assert "1-based: [9]" in pam_mm_txt
+            assert "NGG (TGG) [Valid]" in pam_mm_txt
+            assert "PAM score: 1.0000" in pam_mm_txt
+            assert "Severity: 0.8900" in scores_txt
+            assert "CFD: 0.9100" in scores_txt
+
+            # Navigate to Rank #2 candidate
+            table.focus()
+            await pilot.press("down")
+            await pilot.pause()
+
+            header_txt2 = str(app.query_one("#scoring-detail-header", Label).render())
+            pam_mm_txt2 = str(app.query_one("#scoring-detail-pam-mismatch", Label).render())
+            assert "Rank #2 of 3" in header_txt2
+            assert "CAND-MID" in header_txt2
+            assert "[8, 19]" in pam_mm_txt2
+            assert "NAG (AGG) [Invalid]" in pam_mm_txt2
+
+    _run(_inner())
+
+
+def test_scoring_handles_missing_fields_safely_without_fabricating_scores() -> None:
+    """Verify missing score, PAM, mismatch count, and sequence fields render safely with incomplete status."""
+    partial_candidates = [
+        {
+            "record_id": "PARTIAL-CFD-ONLY",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_positions": [8],
+            "cfd_score": 0.52,
+        },
+        {
+            "record_id": "PARTIAL-NO-SCORE",
+            "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+            "mismatch_count": 3,
+            # target_sequence, mismatch_positions, pam_info, and severity_score omitted
+        },
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(110, 40)) as pilot:
+            app.update_scoring_results(partial_candidates, allow_incomplete=True)
+
+            status_txt = str(app.query_one("#scoring-status", Label).render())
+            banner = app.query_one("#scoring-error-banner", Label)
+            ranking_txt = str(app.query_one("#scoring-ranking-list", Label).render())
+            table = app.query_one("#scoring-results-table", DataTable)
+
+            assert "Incomplete scoring results" in status_txt
+            assert banner.display is True
+            assert "missing score, PAM, or mismatch fields" in str(banner.render())
+            assert table.row_count == 2
+
+            # CFD-only candidate ranks first; completely unscored candidate is marked Unranked
+            assert "#1 PARTIAL-CFD-ONLY" in ranking_txt
+            assert "Unranked PARTIAL-NO-SCORE" in ranking_txt
+            assert "Not available" in ranking_txt
+            assert "PAM: Unavailable" in ranking_txt
+
+            # Inspect Row 0 (CFD-only, missing severity_score, mismatch_count, PAM)
+            assert "CFD Score: 0.5200" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+            assert "Mismatches: Not available (pos: [8])" in str(
+                app.query_one("#scoring-detail-pam-mismatch", Label).render()
+            )
+            assert "Severity: Not available | CFD: 0.5200" in str(
+                app.query_one("#scoring-detail-scores", Label).render()
+            )
+
+            # Inspect Row 1 (no score, mismatch_count=3 without positions)
+            table.focus()
+            await pilot.press("down")
+            await pilot.pause()
+
+            assert "Unranked" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+            assert "positions not provided" in str(
+                app.query_one("#scoring-detail-pam-mismatch", Label).render()
+            )
+            assert "PAM: Unavailable" in str(
+                app.query_one("#scoring-detail-pam-mismatch", Label).render()
+            )
+
+    _run(_inner())
+
+
+def test_empty_scoring_results_distinguishes_initial_completed_and_failed_states() -> None:
+    """Verify empty results display clearly for initial, clean 0-match completion, and failure states."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test() as pilot:
+            # 1. Clean completion with 0 off-target matches
+            app.update_pipeline_results(
+                {
+                    "status": "completed",
+                    "scoring_results": [],
+                    "completed_tasks": 4,
+                    "failed_tasks": 0,
+                    "total_tasks": 4,
+                }
+            )
+            assert app.scan_status == "Completed"
+            assert app.query_one("#scoring-empty-state", Label).display is True
+            assert "0 off-target candidates found" in str(
+                app.query_one("#scoring-status", Label).render()
+            )
+            assert app.query_one("#scoring-error-banner", Label).display is False
+
+            # 2. Failed run clears misleading completion and shows meaningful error
+            app.update_pipeline_results(
+                {
+                    "status": "failed",
+                    "error_message": "CUDA worker crashed during scoring step",
+                    "completed_tasks": 0,
+                    "failed_tasks": 4,
+                    "total_tasks": 4,
+                }
+            )
+            assert app.scan_status == "Failed"
+            assert "Failed" in str(app.query_one("#scoring-status", Label).render())
+            assert app.query_one("#scoring-error-banner", Label).display is True
+            assert "CUDA worker crashed during scoring step" in str(
+                app.query_one("#scoring-error-banner", Label).render()
+            )
+            assert "Ranking unavailable because processing or scoring failed" in str(
+                app.query_one("#scoring-ranking-list", Label).render()
+            )
+
+            # 3. Explicit clear_scoring_results restores clean initial empty state
+            app.clear_scoring_results()
+            assert "No scoring results available" in str(
+                app.query_one("#scoring-status", Label).render()
+            )
+            assert app.query_one("#scoring-error-banner", Label).display is False
+
+    _run(_inner())
+
+
+def test_distributed_task_failure_prevents_misleading_completed_status() -> None:
+    """Verify failed or incomplete distributed task counts override misleading 'Completed' state."""
+    app = GeneWeaverApp()
+
+    # Case 1: Caller passes state="Completed" even though 2 tasks failed and 0 completed
+    app.update_distributed_status(
+        {
+            "dask_available": True,
+            "scheduler_available": True,
+            "state": "Completed",
+            "workers": ["w1"],
+            "completed_tasks": 0,
+            "failed_tasks": 2,
+            "total_tasks": 2,
+        }
+    )
+    assert app.distributed_state == "Failed"
+    assert "Failed" in str(app.query_one("#distributed-processing-state").render())
+    assert "Completed" not in str(app.query_one("#distributed-processing-state").render())
+    assert "2 distributed task(s) failed" in str(
+        app.query_one("#distributed-status-message").render()
+    )
+    assert app.query_one("#distributed-error-message").display is True
+
+    # Case 2: Caller passes state="Completed" with partial completion (3 of 5 tasks)
+    app.update_distributed_progress(
+        completed_tasks=3,
+        pending_tasks=0,
+        running_tasks=0,
+        failed_tasks=2,
+        total_tasks=5,
+        state="Completed",
+    )
+    assert app.distributed_state == "Incomplete"
+    assert "Incomplete" in str(app.query_one("#distributed-processing-state").render())
+    assert app.query_one("#distributed-error-message").display is True
+    assert "2 distributed task(s) failed" in str(
+        app.query_one("#distributed-error-message").render()
+    )
+
+    # Case 3: Subsequent healthy completion clears the error banner
+    app.update_distributed_progress(
+        completed_tasks=5,
+        pending_tasks=0,
+        running_tasks=0,
+        failed_tasks=0,
+        total_tasks=5,
+        state="Completed",
+        message="All 5 tasks succeeded",
+    )
+    assert app.distributed_state == "Completed"
+    assert "Completed" in str(app.query_one("#distributed-processing-state").render())
+    assert app.query_one("#distributed-error-message").display is False
+
+
+def test_scan_status_failed_and_incomplete_show_processing_error_banner() -> None:
+    """Verify ProcessingInfoPanel shows errors on Failed/Incomplete and clears on Completed."""
+    app = GeneWeaverApp()
+
+    app.update_scan_status("Failed", message="Worker lost connection")
+    assert app.scan_status == "Failed"
+    assert app.query_one("#processing-error-message").display is True
+    assert "Worker lost connection" in str(
+        app.query_one("#processing-error-message").render()
+    )
+    assert "Failed" in str(app.query_one("#processing-status-message").render())
+
+    app.update_scan_status("Incomplete", message="2 of 5 batches timed out")
+    assert app.scan_status == "Incomplete"
+    assert app.query_one("#processing-error-message").display is True
+    assert "2 of 5 batches timed out" in str(
+        app.query_one("#processing-error-message").render()
+    )
+
+    app.update_scan_status("Completed")
+    assert app.scan_status == "Completed"
+    assert app.query_one("#processing-error-message").display is False
+    assert "Completed successfully" in str(
+        app.query_one("#processing-status-message").render()
+    )
+
+
+def test_all_week3_day3_widget_ids_unique() -> None:
+    """Verify zero widget ID collisions including all Week 3 Day 3 widgets."""
+    app = GeneWeaverApp()
+    all_ids: list[str] = []
+
+    def collect_ids(widget) -> None:
+        if getattr(widget, "id", None):
+            all_ids.append(widget.id)
+        for child in getattr(widget, "_pending_children", []):
+            collect_ids(child)
+        if isinstance(
+            widget,
+            (
+                ProjectStatusPanel,
+                GpuStatusPanel,
+                GpuMemoryPanel,
+                DistributedStatusPanel,
+                ProcessingInfoPanel,
+                ResultsPanel,
+                ScoringResultsPanel,
+                BenchmarkResultsPanel,
+            ),
+        ):
+            for composed_child in widget.compose():
+                collect_ids(composed_child)
+
+    for top_w in app.compose():
+        collect_ids(top_w)
+
+    assert len(all_ids) == len(set(all_ids)), f"Duplicate widget IDs detected: {all_ids}"
+    for expected_id in (
+        "processing-status-message",
+        "processing-error-message",
+        "distributed-error-message",
+        "scoring-error-banner",
+        "scoring-ranking-box",
+        "scoring-ranking-header",
+        "scoring-ranking-list",
+        "scoring-detail-alignment",
+    ):
+        assert expected_id in all_ids
+
+
+def test_scoring_ranking_and_details_with_dict_pam_and_alt_scores() -> None:
+    """Verify ranking and detail views handle dict PAM payloads, chromosome coords, and alt score keys."""
+    candidates = [
+        {
+            "record_id": "ALT-SECOND",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 1,
+            "mismatch_positions": [8],
+            "pam_info": {"type": "NAG", "sequence": "AGG", "valid": False, "score": 0.25},
+            "risk_score": 0.35,
+            "chromosome": "chr2",
+            "start": 200,
+            "end": 223,
+        },
+        {
+            "record_id": "ALT-FIRST",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "mismatch_count": 0,
+            "pam_info": {"type": "NGG", "sequence": "TGG", "valid": True, "score": 1.0},
+            "mit_score": 0.92,
+            "chromosome": "chr17",
+            "start": 41200,
+            "end": 41223,
+            "strand": "-",
+        },
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(110, 42)) as pilot:
+            app.update_scoring_results(candidates, allow_incomplete=True)
+
+            ranking_txt = str(app.query_one("#scoring-ranking-list", Label).render())
+            assert "#1 ALT-FIRST" in ranking_txt
+            assert "#2 ALT-SECOND" in ranking_txt
+            assert ranking_txt.index("#1 ALT-FIRST") < ranking_txt.index("#2 ALT-SECOND")
+            assert "0.9200 (MIT)" in ranking_txt
+            assert "NGG (TGG) [Valid]" in ranking_txt
+
+            header_txt = str(app.query_one("#scoring-detail-header", Label).render())
+            pam_mm_txt = str(app.query_one("#scoring-detail-pam-mismatch", Label).render())
+            scores_txt = str(app.query_one("#scoring-detail-scores", Label).render())
+            assert "chr17:41200..41223" in header_txt
+            assert "strand -" in header_txt
+            assert "MIT Score: 0.9200" in header_txt
+            assert "NGG (TGG) [Valid] | PAM score: 1.0000" in pam_mm_txt
+            assert "MIT: 0.9200" in scores_txt
+
+    _run(_inner())
+
+
+def test_pipeline_incomplete_scoring_avoids_misleading_completed_message() -> None:
+    """Verify completed pipeline with missing candidate scoring fields flags Incomplete cleanly."""
+    app = GeneWeaverApp()
+    app.update_pipeline_results(
+        {
+            "status": "completed",
+            "scoring_results": [
+                {
+                    "record_id": "SITE-INCOMPLETE",
+                    "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                    "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                    "mismatch_count": 1,
+                    "pam_info": None,
+                    "severity_score": None,
+                }
+            ],
+        }
+    )
+
+    assert app.scan_status == "Incomplete"
+    proc_status = str(app.query_one("#processing-status-message", Label).render())
+    assert "Incomplete" in proc_status
+    assert "Completed successfully" not in proc_status
+    assert app.query_one("#processing-error-message", Label).display is True
+
+
+def test_pipeline_distributed_state_failed_overrides_missing_top_level_status() -> None:
+    """Verify distributed_status.state='Failed' surfaces failure even without top-level status/counts."""
+    app = GeneWeaverApp()
+    app.update_pipeline_results(
+        {
+            "distributed_status": {
+                "dask_available": True,
+                "scheduler_available": True,
+                "state": "Failed",
+                "error_message": "Scheduler lost all CUDA workers",
+            }
+        }
+    )
+
+    assert app.scan_status == "Failed"
+    assert app.distributed_state == "Failed"
+    assert "Scheduler lost all CUDA workers" in str(
+        app.query_one("#processing-error-message", Label).render()
+    )
+    assert "Scheduler lost all CUDA workers" in str(
+        app.query_one("#distributed-error-message", Label).render()
+    )
+    assert "Scheduler lost all CUDA workers" in str(
+        app.query_one("#scoring-error-banner", Label).render()
+    )
+
+
+def test_incomplete_partial_scoring_status_without_missing_fields() -> None:
+    """Verify status='incomplete' with complete candidate fields reports partial results accurately."""
+    app = GeneWeaverApp()
+    app.update_scoring_results(
+        [
+            {
+                "record_id": "PARTIAL-COMPLETE-FIELDS",
+                "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                "mismatch_count": 1,
+                "pam_info": "NGG (TGG)",
+                "severity_score": 0.42,
+            }
+        ],
+        status="incomplete",
+        allow_incomplete=True,
+    )
+
+    status_txt = str(app.query_one("#scoring-status", Label).render())
+    banner_txt = str(app.query_one("#scoring-error-banner", Label).render())
+    assert "partial site(s) loaded" in status_txt
+    assert "0 missing" not in status_txt
+    assert "partial scoring results" in banner_txt
+
+
+def test_unmounted_pipeline_scoring_syncs_on_mount() -> None:
+    """Verify pipeline scoring loaded before mount syncs into DataTable once mounted."""
+    async def _inner():
+        app = GeneWeaverApp()
+        app.update_pipeline_results(
+            {
+                "status": "completed",
+                "scoring_results": [
+                    {
+                        "record_id": "PREMOUNT-1",
+                        "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                        "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                        "mismatch_count": 1,
+                        "pam_info": "NGG (TGG)",
+                        "severity_score": 0.77,
+                    }
+                ],
+            }
+        )
+        async with app.run_test(size=(110, 40)) as pilot:
+            table = app.query_one("#scoring-results-table", DataTable)
+            assert table.row_count == 1
+            assert "PREMOUNT-1" in str(app.query_one("#scoring-ranking-list", Label).render())
+
+    _run(_inner())

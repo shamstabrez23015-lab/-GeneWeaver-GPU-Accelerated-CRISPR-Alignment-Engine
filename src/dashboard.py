@@ -1,14 +1,15 @@
 """
 GeneWeaver: GPU-Accelerated CRISPR Alignment Engine
-Terminal Dashboard (Week 3 Day 1)
+Terminal Dashboard (Week 3 Days 1-3)
 
 A clean, modular terminal interface built with Textual with a structured
 layout including a Header, Sidebar (system, GPU status, GPU memory, and
 distributed processing status), Main Content area (processing info, progress bar,
-alignment results with mismatch visualization, biological scoring results,
-benchmark results), and Footer. Provides dynamic update capabilities for scan
-status, progress, alignment results DataTable, biological scoring results,
-distributed processing status, benchmark results, and GPU diagnostics.
+alignment results with mismatch visualization, biological scoring & off-target
+ranking results, benchmark results), and Footer. Provides dynamic update
+capabilities for scan status, progress, alignment results DataTable, ranked
+off-target scoring results, distributed processing status and error reporting,
+benchmark results, and GPU diagnostics.
 """
 
 from __future__ import annotations
@@ -16,10 +17,10 @@ from __future__ import annotations
 import importlib.util
 import math
 
-from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container
+from textual.content import Content
 from textual.widgets import DataTable, Footer, Header, Label, ProgressBar
 
 # Required fields for update_alignment_results
@@ -469,29 +470,283 @@ def _resolve_mismatch_indices(
     return sorted(indices)
 
 
-def _format_highlighted_sequence(sequence: str, mismatch_indices: set[int]) -> Text:
-    """Build a Rich Text representation highlighting mismatch positions in a sequence."""
-    text = Text(sequence)
+def _has_active_app(widget: object) -> bool:
+    """Return True if ``widget`` has an active Textual app context."""
+    try:
+        _ = widget.app  # type: ignore[attr-defined]
+        return True
+    except RuntimeError:
+        return False
+
+
+def _format_highlighted_sequence(sequence: str, mismatch_indices: set[int]) -> Content:
+    """Build a Textual Content representation highlighting mismatch positions in a sequence."""
+    content = Content(sequence)
     for idx in sorted(mismatch_indices):
         if 0 <= idx < len(sequence):
-            text.stylize("bold bright_red underline", idx, idx + 1)
-    return text
+            content = content.stylize("bold bright_red underline", idx, idx + 1)
+    return content
 
 
 def _build_alignment_match_line(
     offtarget: str,
     mismatch_indices: set[int],
     target: str | None = None,
-) -> Text:
+) -> Content:
     """Build a character-aligned match/mismatch indicator line for terminal display."""
-    line = Text()
     match_char = "|" if target is not None else "·"
+    match_style = "green" if target is not None else "dim"
+    parts: list[tuple[str, str]] = []
     for idx in range(len(offtarget)):
         if idx in mismatch_indices:
-            line.append("^", style="bold bright_red")
+            parts.append(("^", "bold bright_red"))
         else:
-            line.append(match_char, style="green" if target is not None else "dim")
-    return line
+            parts.append((match_char, match_style))
+    return Content.assemble(*parts) if parts else Content("")
+
+
+def _bold_label(prefix: str, value: str, *, style: str | None = None) -> Content:
+    """Create a Textual Content label with a bold prefix and literal unparsed value."""
+    return Content.assemble((prefix, "bold"), (value, style or ""))
+
+
+def _is_valid_number(value: object) -> bool:
+    """Return True if ``value`` is a finite int/float (excluding bool)."""
+    return (
+        value is not None
+        and not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _extract_primary_score(item: dict) -> tuple[float | None, str | None]:
+    """Return the primary numeric score and label from a scoring result dict."""
+    for key, label in (
+        ("severity_score", "Severity"),
+        ("off_target_score", "Off-Target"),
+        ("cfd_score", "CFD"),
+        ("mit_score", "MIT"),
+        ("score", "Score"),
+        ("risk_score", "Risk"),
+        ("composite_score", "Composite"),
+        ("total_score", "Total"),
+    ):
+        val = item.get(key)
+        if _is_valid_number(val):
+            return float(val), label
+    return None, None
+
+
+def _extract_mismatch_count(item: dict) -> int | None:
+    """Return non-negative mismatch count from a candidate dict, or None if unavailable."""
+    for key in ("mismatch_count", "mismatches"):
+        val = item.get(key)
+        if val is not None and not isinstance(val, bool) and isinstance(val, int) and val >= 0:
+            return val
+    return None
+
+
+def _extract_raw_mismatch_positions(item: dict) -> list[int]:
+    """Return sorted unique non-negative mismatch positions if supplied."""
+    raw = item.get("mismatch_positions")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return sorted(
+        {
+            pos
+            for pos in raw
+            if isinstance(pos, int) and not isinstance(pos, bool) and pos >= 0
+        }
+    )
+
+
+def _format_pam_display(item: dict, *, include_score: bool = False) -> str:
+    """Format PAM-related fields from a scoring dict without inventing missing values."""
+    parts: list[str] = []
+    pam_info = item.get("pam_info")
+    dict_valid: bool | None = None
+    dict_score: float | None = None
+    dict_score_label: str | None = None
+
+    if isinstance(pam_info, dict):
+        pam_type = (
+            pam_info.get("pam_type")
+            or pam_info.get("type")
+            or pam_info.get("canonical_pam")
+            or pam_info.get("expected_pam")
+        )
+        pam_seq = pam_info.get("pam_sequence") or pam_info.get("sequence") or pam_info.get("pam")
+        pam_status = pam_info.get("pam_status") or pam_info.get("status")
+        type_str = str(pam_type).strip() if pam_type is not None and str(pam_type).strip() else ""
+        seq_str = str(pam_seq).strip() if pam_seq is not None and str(pam_seq).strip() else ""
+        if type_str and seq_str:
+            parts.append(f"{type_str} ({seq_str})")
+        elif seq_str:
+            parts.append(seq_str)
+        elif type_str:
+            parts.append(type_str)
+        elif pam_status is not None and str(pam_status).strip():
+            parts.append(str(pam_status).strip())
+
+        for vkey in ("pam_valid", "valid", "has_valid_pam", "is_valid_pam", "pam_match"):
+            if isinstance(pam_info.get(vkey), bool):
+                dict_valid = pam_info[vkey]
+                break
+        for skey, slabel in (("pam_score", "PAM score"), ("score", "PAM score"), ("pam_penalty", "PAM penalty")):
+            if _is_valid_number(pam_info.get(skey)):
+                dict_score = float(pam_info[skey])
+                dict_score_label = slabel
+                break
+    elif pam_info is not None and str(pam_info).strip():
+        parts.append(str(pam_info).strip())
+    else:
+        pam_type = item.get("pam_type") or item.get("canonical_pam") or item.get("expected_pam")
+        pam_seq = item.get("pam_sequence") or item.get("pam")
+        pam_status = item.get("pam_status")
+        type_str = str(pam_type).strip() if pam_type is not None and str(pam_type).strip() else ""
+        seq_str = str(pam_seq).strip() if pam_seq is not None and str(pam_seq).strip() else ""
+        if type_str and seq_str:
+            parts.append(f"{type_str} ({seq_str})")
+        elif seq_str:
+            parts.append(seq_str)
+        elif type_str:
+            parts.append(type_str)
+        elif pam_status is not None and str(pam_status).strip():
+            parts.append(str(pam_status).strip())
+
+    applied_valid = False
+    for valid_key in ("pam_valid", "has_valid_pam", "is_valid_pam", "pam_match"):
+        valid_val = item.get(valid_key)
+        if isinstance(valid_val, bool):
+            validity_label = "Valid" if valid_val else "Invalid"
+            if parts:
+                if not (parts[-1].endswith("[Valid]") or parts[-1].endswith("[Invalid]")):
+                    parts[-1] = f"{parts[-1]} [{validity_label}]"
+            else:
+                parts.append(f"PAM {validity_label}")
+            applied_valid = True
+            break
+    if not applied_valid and isinstance(dict_valid, bool):
+        validity_label = "Valid" if dict_valid else "Invalid"
+        if parts:
+            if not (parts[-1].endswith("[Valid]") or parts[-1].endswith("[Invalid]")):
+                parts[-1] = f"{parts[-1]} [{validity_label}]"
+        else:
+            parts.append(f"PAM {validity_label}")
+
+    if include_score:
+        added_score = False
+        for score_key in ("pam_score", "pam_penalty"):
+            score_val = item.get(score_key)
+            if _is_valid_number(score_val):
+                label = "PAM score" if score_key == "pam_score" else "PAM penalty"
+                parts.append(f"{label}: {float(score_val):.4f}")
+                added_score = True
+        if not added_score and dict_score is not None and dict_score_label is not None:
+            parts.append(f"{dict_score_label}: {dict_score:.4f}")
+
+    return " | ".join(parts) if parts else "Unavailable"
+
+
+def _normalize_scoring_item(item: dict) -> dict:
+    """Normalize optional/alternate scoring keys safely without inventing missing metrics."""
+    normalized = dict(item)
+    if "target_sequence" not in normalized:
+        for alt in ("target", "guide_sequence", "sgRNA"):
+            if isinstance(normalized.get(alt), str) and normalized[alt].strip():
+                normalized["target_sequence"] = normalized[alt].strip()
+                break
+        else:
+            normalized["target_sequence"] = None
+
+    if "off_target_sequence" not in normalized:
+        for alt in ("matched_sequence", "sequence", "off_target"):
+            if isinstance(normalized.get(alt), str) and normalized[alt].strip():
+                normalized["off_target_sequence"] = normalized[alt].strip()
+                break
+        else:
+            normalized["off_target_sequence"] = None
+
+    if "mismatch_count" not in normalized:
+        normalized["mismatch_count"] = _extract_mismatch_count(normalized)
+
+    raw_pam = normalized.get("pam_info")
+    if isinstance(raw_pam, dict):
+        for skey in ("pam_score", "score"):
+            if "pam_score" not in normalized and _is_valid_number(raw_pam.get(skey)):
+                normalized["pam_score"] = float(raw_pam[skey])
+                break
+        if "pam_penalty" not in normalized and _is_valid_number(raw_pam.get("pam_penalty")):
+            normalized["pam_penalty"] = float(raw_pam["pam_penalty"])
+
+    if "pam_info" not in normalized or raw_pam is None or isinstance(raw_pam, dict):
+        pam_fallback = _format_pam_display(normalized, include_score=False)
+        normalized["pam_info"] = None if pam_fallback == "Unavailable" else pam_fallback
+
+    if "severity_score" not in normalized:
+        normalized["severity_score"] = None
+
+    return normalized
+
+
+def rank_scoring_results(results: list[dict]) -> list[dict]:
+    """Return a ranked copy of scoring results using actual scores from the scoring module.
+
+    Ranking order:
+    1. Explicit positive integer ``rank`` (ascending) when supplied by the scoring module.
+    2. Scored candidates before unscored candidates.
+    3. Primary numeric score (``severity_score``, ``off_target_score``, ``cfd_score``,
+       ``mit_score``, or ``score``) descending.
+    4. ``mismatch_count`` ascending (tie-breaker; fewer mismatches ranked higher).
+    5. Original input order (stable sort).
+    """
+    indexed: list[tuple[int, dict]] = [(idx, dict(item)) for idx, item in enumerate(results)]
+
+    def _sort_key(entry: tuple[int, dict]) -> tuple[int, int, int, float, float, int]:
+        idx, item = entry
+        explicit_rank = item.get("rank")
+        has_explicit = (
+            isinstance(explicit_rank, int)
+            and not isinstance(explicit_rank, bool)
+            and explicit_rank > 0
+        )
+        score, _ = _extract_primary_score(item)
+        has_score = score is not None
+        mm = _extract_mismatch_count(item)
+        mm_key = float(mm) if mm is not None else float("inf")
+        return (
+            0 if has_explicit else 1,
+            explicit_rank if has_explicit else 0,
+            0 if has_score else 1,
+            -(score if score is not None else 0.0),
+            mm_key,
+            idx,
+        )
+
+    indexed.sort(key=_sort_key)
+
+    ranked: list[dict] = []
+    next_rank = 1
+    for _, item in indexed:
+        explicit_rank = item.get("rank")
+        has_explicit = (
+            isinstance(explicit_rank, int)
+            and not isinstance(explicit_rank, bool)
+            and explicit_rank > 0
+        )
+        score, _ = _extract_primary_score(item)
+        if has_explicit:
+            item["_display_rank"] = explicit_rank
+            next_rank = max(next_rank, explicit_rank + 1)
+        elif score is not None:
+            item["_display_rank"] = next_rank
+            item["rank"] = next_rank
+            next_rank += 1
+        else:
+            item["_display_rank"] = None
+        ranked.append(item)
+    return ranked
 
 
 class DistributedStatusPanel(Container):
@@ -572,6 +827,12 @@ class DistributedStatusPanel(Container):
             id="distributed-status-message",
             classes="stat-line",
         )
+        self.distributed_error_widget = Label(
+            "",
+            id="distributed-error-message",
+            classes="error-banner",
+        )
+        self.distributed_error_widget.display = False
 
     def compose(self) -> ComposeResult:
         yield self.dask_availability_widget
@@ -586,6 +847,7 @@ class DistributedStatusPanel(Container):
         yield self.distributed_progress_label
         yield self.distributed_progress_bar
         yield self.status_message_widget
+        yield self.distributed_error_widget
 
     def update_status(
         self,
@@ -602,6 +864,7 @@ class DistributedStatusPanel(Container):
         pending_tasks_display: str = "Not available",
         progress_value: int | None = None,
         progress_display: str = "Not available",
+        error_message: str | None = None,
     ) -> None:
         """Update all distributed processing status, worker, and progress widgets."""
         self._dask_status = dask_status
@@ -635,7 +898,15 @@ class DistributedStatusPanel(Container):
         self.distributed_progress_bar.update(
             progress=progress_value if progress_value is not None else 0
         )
-        self.status_message_widget.update(f"[b]Details:[/b] {details}")
+        self.status_message_widget.update(_bold_label("Details: ", details))
+        if error_message and error_message.strip():
+            self.distributed_error_widget.update(
+                _bold_label("Alert: ", error_message.strip())
+            )
+            self.distributed_error_widget.display = True
+        else:
+            self.distributed_error_widget.update("")
+            self.distributed_error_widget.display = False
 
     def update_progress_only(
         self,
@@ -646,6 +917,7 @@ class DistributedStatusPanel(Container):
         progress_value: int | None,
         progress_display: str,
         details: str | None = None,
+        error_message: str | None = None,
     ) -> None:
         """Update distributed sequence processing state, task counts, and progress bar."""
         self._processing_state = processing_state
@@ -664,7 +936,15 @@ class DistributedStatusPanel(Container):
         )
         if details is not None:
             self._details_display = details
-            self.status_message_widget.update(f"[b]Details:[/b] {details}")
+            self.status_message_widget.update(_bold_label("Details: ", details))
+        if error_message and error_message.strip():
+            self.distributed_error_widget.update(
+                _bold_label("Alert: ", error_message.strip())
+            )
+            self.distributed_error_widget.display = True
+        else:
+            self.distributed_error_widget.update("")
+            self.distributed_error_widget.display = False
 
     def query_one(self, selector, *args, **kwargs):
         """Query for a child widget with fallback for unmounted tests."""
@@ -684,6 +964,7 @@ class DistributedStatusPanel(Container):
                 "#distributed-progress-label": self.distributed_progress_label,
                 "#distributed-progress-bar": self.distributed_progress_bar,
                 "#distributed-status-message": self.status_message_widget,
+                "#distributed-error-message": self.distributed_error_widget,
             }
             if selector in mapping:
                 return mapping[selector]
@@ -697,6 +978,32 @@ class ProcessingInfoPanel(Container):
         super().__init__(*args, **kwargs)
         self.border_title = "Processing Information"
         self._current_progress: int = 0
+        self.genome_batch_widget = Label(
+            "[b]Genome batch:[/b] None",
+            id="status-genome-batch",
+            classes="stat-line",
+        )
+        self.sequences_scanned_widget = Label(
+            "[b]Sequences scanned:[/b] 0",
+            id="status-sequences-scanned",
+            classes="stat-line",
+        )
+        self.targets_identified_widget = Label(
+            "[b]Targets identified:[/b] 0",
+            id="status-targets-identified",
+            classes="stat-line",
+        )
+        self.processing_status_widget = Label(
+            "[b]Processing Status:[/b] Ready — waiting to start",
+            id="processing-status-message",
+            classes="stat-line",
+        )
+        self.processing_error_widget = Label(
+            "",
+            id="processing-error-message",
+            classes="error-banner",
+        )
+        self.processing_error_widget.display = False
         self.progress_label = Label(
             f"[b]Alignment progress:[/b] {self._current_progress}%",
             id="label-progress",
@@ -709,9 +1016,11 @@ class ProcessingInfoPanel(Container):
         )
 
     def compose(self) -> ComposeResult:
-        yield Label("[b]Genome batch:[/b] None", id="status-genome-batch", classes="stat-line")
-        yield Label("[b]Sequences scanned:[/b] 0", id="status-sequences-scanned", classes="stat-line")
-        yield Label("[b]Targets identified:[/b] 0", id="status-targets-identified", classes="stat-line")
+        yield self.genome_batch_widget
+        yield self.sequences_scanned_widget
+        yield self.targets_identified_widget
+        yield self.processing_status_widget
+        yield self.processing_error_widget
         yield self.progress_label
         yield self.progress_bar
 
@@ -720,6 +1029,60 @@ class ProcessingInfoPanel(Container):
         self._current_progress = progress
         self.progress_bar.update(progress=progress)
         self.progress_label.update(f"[b]Alignment progress:[/b] {progress}%")
+
+    def update_processing_info(
+        self,
+        *,
+        status_message: str | None = None,
+        error_message: str | None = None,
+        genome_batch: str | None = None,
+        sequences_scanned: int | None = None,
+        targets_identified: int | None = None,
+    ) -> None:
+        """Update processing metadata, status message, and error alert display."""
+        if genome_batch is not None:
+            self.genome_batch_widget.update(
+                _bold_label("Genome batch: ", genome_batch)
+            )
+        if sequences_scanned is not None:
+            self.sequences_scanned_widget.update(
+                f"[b]Sequences scanned:[/b] {sequences_scanned}"
+            )
+        if targets_identified is not None:
+            self.targets_identified_widget.update(
+                f"[b]Targets identified:[/b] {targets_identified}"
+            )
+        if status_message is not None:
+            self.processing_status_widget.update(
+                _bold_label("Processing Status: ", status_message)
+            )
+        if error_message is not None:
+            if error_message.strip():
+                self.processing_error_widget.update(
+                    _bold_label("Error / Warning: ", error_message.strip())
+                )
+                self.processing_error_widget.display = True
+            else:
+                self.processing_error_widget.update("")
+                self.processing_error_widget.display = False
+
+    def query_one(self, selector, *args, **kwargs):
+        """Query for a child widget with fallback for unmounted tests."""
+        try:
+            return super().query_one(selector, *args, **kwargs)
+        except Exception:
+            mapping = {
+                "#status-genome-batch": self.genome_batch_widget,
+                "#status-sequences-scanned": self.sequences_scanned_widget,
+                "#status-targets-identified": self.targets_identified_widget,
+                "#processing-status-message": self.processing_status_widget,
+                "#processing-error-message": self.processing_error_widget,
+                "#label-progress": self.progress_label,
+                "#alignment-progress": self.progress_bar,
+            }
+            if selector in mapping:
+                return mapping[selector]
+            raise
 
 
 class ResultsPanel(Container):
@@ -883,27 +1246,31 @@ class ResultsPanel(Container):
         )
 
         if target_seq is not None:
-            target_text = Text("Target    : ", style="bold")
-            target_text.append(target_seq, style="cyan")
-            self.target_line_label.update(target_text)
+            self.target_line_label.update(
+                Content.assemble(("Target    : ", "bold"), (target_seq, "cyan"))
+            )
         else:
             self.target_line_label.update("[b]Target    :[/b] Not provided")
 
-        match_text = Text("Alignment : ", style="bold")
-        match_text.append_text(
-            _build_alignment_match_line(matched_seq, mismatch_set, target=target_seq)
+        self.match_line_label.update(
+            Content.assemble(
+                ("Alignment : ", "bold"),
+                _build_alignment_match_line(matched_seq, mismatch_set, target=target_seq),
+            )
         )
-        self.match_line_label.update(match_text)
 
-        offtarget_text = Text("Off-Target: ", style="bold")
-        offtarget_text.append_text(_format_highlighted_sequence(matched_seq, mismatch_set))
-        self.offtarget_line_label.update(offtarget_text)
+        self.offtarget_line_label.update(
+            Content.assemble(
+                ("Off-Target: ", "bold"),
+                _format_highlighted_sequence(matched_seq, mismatch_set),
+            )
+        )
 
         if mismatch_indices:
             pos_0 = ", ".join(str(p) for p in mismatch_indices)
             pos_1 = ", ".join(str(p + 1) for p in mismatch_indices)
             self.mismatch_info_label.update(
-                f"[b]Mismatches:[/b] 0-based [{pos_0}] | 1-based [{pos_1}]"
+                _bold_label("Mismatches: ", f"0-based [{pos_0}] | 1-based [{pos_1}]")
             )
         elif mismatch_count == 0:
             self.mismatch_info_label.update("[b]Mismatches:[/b] Exact match (0 mismatches)")
@@ -945,7 +1312,7 @@ class ResultsPanel(Container):
 
 
 class ScoringResultsPanel(Container):
-    """Main content panel displaying biological off-target scoring results."""
+    """Main content panel displaying biological off-target scoring and ranking results."""
 
     _COLUMNS: list[tuple[str, int]] = [
         ("Target Sequence", 24),
@@ -954,6 +1321,11 @@ class ScoringResultsPanel(Container):
         ("PAM Info", 14),
         ("Severity Score", 14),
     ]
+
+    _DEFAULT_EMPTY_TEXT: str = (
+        "No biological scoring results available yet. Connect or run the scoring module "
+        "to inspect ranked off-target candidates, mismatch positions, PAM info, and severity scores."
+    )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -964,14 +1336,27 @@ class ScoringResultsPanel(Container):
             id="scoring-status",
             classes="stat-line",
         )
+        self.scoring_error_widget = Label(
+            "",
+            id="scoring-error-banner",
+            classes="error-banner",
+        )
+        self.scoring_error_widget.display = False
         self.scoring_summary_widget = Label(
             "[b]Scored Sites:[/b] 0 | [b]Mismatches:[/b] -- | [b]Max Severity:[/b] Not available",
             id="scoring-summary",
             classes="stat-line",
         )
+        self.scoring_ranking_header_widget = Label(
+            "[b]Ranked Off-Target Candidates:[/b] None available",
+            id="scoring-ranking-header",
+        )
+        self.scoring_ranking_list_widget = Label(
+            "Ranked candidates will appear here once scoring results are produced.",
+            id="scoring-ranking-list",
+        )
         self.scoring_empty_widget = Label(
-            "No biological scoring results available yet. Connect or run the scoring module "
-            "to inspect target sequence, off-target sequence, mismatch count, PAM info, and severity score.",
+            self._DEFAULT_EMPTY_TEXT,
             id="scoring-empty-state",
             classes="results-empty",
         )
@@ -988,6 +1373,10 @@ class ScoringResultsPanel(Container):
             "[b]Target    :[/b] Not available",
             id="scoring-detail-target",
         )
+        self.scoring_detail_alignment_widget = Label(
+            "[b]Alignment :[/b] --",
+            id="scoring-detail-alignment",
+        )
         self.scoring_detail_offtarget_widget = Label(
             "[b]Off-Target:[/b] --",
             id="scoring-detail-offtarget",
@@ -1003,12 +1392,19 @@ class ScoringResultsPanel(Container):
 
     def compose(self) -> ComposeResult:
         yield self.scoring_status_widget
+        yield self.scoring_error_widget
         yield self.scoring_summary_widget
+        yield Container(
+            self.scoring_ranking_header_widget,
+            self.scoring_ranking_list_widget,
+            id="scoring-ranking-box",
+        )
         yield self.scoring_empty_widget
         yield self.scoring_table
         yield Container(
             self.scoring_detail_header_widget,
             self.scoring_detail_target_widget,
+            self.scoring_detail_alignment_widget,
             self.scoring_detail_offtarget_widget,
             self.scoring_detail_pam_mismatch_widget,
             self.scoring_detail_scores_widget,
@@ -1018,6 +1414,8 @@ class ScoringResultsPanel(Container):
     def on_mount(self) -> None:
         """Add columns to the scoring DataTable once the app context is live."""
         self.ensure_columns()
+        if self._records:
+            self._populate_scoring_table()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Update scoring detail breakdown as the user navigates rows."""
@@ -1041,6 +1439,7 @@ class ScoringResultsPanel(Container):
             "[b]Selected Scored Site:[/b] None selected"
         )
         self.scoring_detail_target_widget.update("[b]Target    :[/b] Not available")
+        self.scoring_detail_alignment_widget.update("[b]Alignment :[/b] --")
         self.scoring_detail_offtarget_widget.update("[b]Off-Target:[/b] --")
         self.scoring_detail_pam_mismatch_widget.update(
             "[b]Mismatch & PAM:[/b] Mismatches: -- | PAM: --"
@@ -1049,58 +1448,209 @@ class ScoringResultsPanel(Container):
             "[b]Calculated Scores:[/b] Not available"
         )
 
+    def _update_ranking_display(self, records: list[dict], *, failed: bool = False) -> None:
+        """Render a concise, beginner-friendly ranked off-target leaderboard."""
+        if not records:
+            self.scoring_ranking_header_widget.update(
+                "[b]Ranked Off-Target Candidates:[/b] None available"
+            )
+            if failed:
+                self.scoring_ranking_list_widget.update(
+                    "Ranking unavailable because processing or scoring failed."
+                )
+            else:
+                self.scoring_ranking_list_widget.update(
+                    "Ranked candidates will appear here once scoring results are produced."
+                )
+            return
+
+        scored_count = sum(1 for item in records if _extract_primary_score(item)[0] is not None)
+        max_shown = 8
+        shown = min(len(records), max_shown)
+        if scored_count == len(records):
+            header_note = f"Top {shown} of {len(records)} (highest score first)"
+        elif scored_count > 0:
+            header_note = (
+                f"Top {shown} of {len(records)} ({scored_count} scored, "
+                f"{len(records) - scored_count} unranked)"
+            )
+        else:
+            header_note = f"{len(records)} candidate(s) (scores unavailable — ordered by mismatch count)"
+        self.scoring_ranking_header_widget.update(
+            f"[b]Ranked Off-Target Candidates:[/b] {header_note}"
+        )
+
+        parts: list[str | tuple[str, str] | Content] = []
+        for idx, item in enumerate(records[:max_shown]):
+            if idx > 0:
+                parts.append("\n")
+            rank_val = item.get("_display_rank")
+            rank_label = f"#{rank_val}" if rank_val is not None else "Unranked"
+            site_label = str(item.get("record_id") or f"Site {idx + 1}")
+            offtarget_raw = item.get("off_target_sequence")
+            seq_preview = (
+                str(offtarget_raw)
+                if offtarget_raw is not None and str(offtarget_raw).strip()
+                else "Sequence unavailable"
+            )
+            score_val, score_kind = _extract_primary_score(item)
+            if score_val is not None:
+                score_str = (
+                    f"{score_val:.4f}"
+                    if score_kind == "Severity"
+                    else f"{score_val:.4f} ({score_kind})"
+                )
+            else:
+                score_str = "Not available"
+
+            mm_count = _extract_mismatch_count(item)
+            mm_str = str(mm_count) if mm_count is not None else "Not available"
+            target_raw = item.get("target_sequence")
+            if offtarget_raw is not None and str(offtarget_raw).strip():
+                mm_positions = _resolve_mismatch_indices(
+                    str(offtarget_raw),
+                    mismatch_positions=item.get("mismatch_positions"),
+                    target_sequence=str(target_raw) if target_raw is not None else None,
+                )
+            else:
+                mm_positions = _extract_raw_mismatch_positions(item)
+            pos_str = (
+                f" [{', '.join(str(p) for p in mm_positions)}]"
+                if mm_positions
+                else ""
+            )
+            pam_str = _format_pam_display(item, include_score=False)
+
+            parts.append((f"{rank_label} ", "bold cyan" if rank_val is not None else "bold yellow"))
+            parts.append(f"{site_label} ({seq_preview}) | ")
+            parts.append(f"Score: {score_str} | Mismatches: {mm_str}{pos_str} | PAM: {pam_str}")
+
+        if len(records) > max_shown:
+            parts.append(
+                (f"\n... +{len(records) - max_shown} more candidate(s) in the table below", "dim")
+            )
+        self.scoring_ranking_list_widget.update(Content.assemble(*parts))
+
     def show_scoring_detail(self, index: int) -> None:
-        """Render organized mismatch, PAM, and calculated scoring details for ``index``."""
+        """Render organized rank, mismatch, PAM, and calculated scoring details for ``index``."""
         if not (0 <= index < len(self._records)):
             self.clear_detail_view()
             return
 
         item = self._records[index]
-        target_seq = str(item["target_sequence"])
-        offtarget_seq = str(item["off_target_sequence"])
-        mismatch_count = int(item["mismatch_count"])
-        pam_raw = item["pam_info"]
-        pam_display = str(pam_raw).strip() if pam_raw is not None and str(pam_raw).strip() else "Unavailable"
-        score_raw = item["severity_score"]
-        score_display = f"{float(score_raw):.4f}" if score_raw is not None else "Not available"
-
-        mismatch_indices = _resolve_mismatch_indices(
-            offtarget_seq,
-            mismatch_positions=item.get("mismatch_positions"),
-            target_sequence=target_seq,
+        target_raw = item.get("target_sequence")
+        target_seq = (
+            str(target_raw).strip()
+            if target_raw is not None and str(target_raw).strip()
+            else None
         )
+        offtarget_raw = item.get("off_target_sequence")
+        offtarget_seq = (
+            str(offtarget_raw).strip()
+            if offtarget_raw is not None and str(offtarget_raw).strip()
+            else None
+        )
+
+        mismatch_count = _extract_mismatch_count(item)
+        pam_display = _format_pam_display(item, include_score=True)
+
+        sev_raw = item.get("severity_score")
+        sev_display = (
+            f"{float(sev_raw):.4f}" if _is_valid_number(sev_raw) else "Not available"
+        )
+        primary_score, primary_label = _extract_primary_score(item)
+        rank_val = item.get("_display_rank")
+        rank_prefix = f"Rank #{rank_val} of {len(self._records)}" if rank_val is not None else "Unranked"
+
+        if offtarget_seq is not None:
+            mismatch_indices = _resolve_mismatch_indices(
+                offtarget_seq,
+                mismatch_positions=item.get("mismatch_positions"),
+                target_sequence=target_seq,
+            )
+        else:
+            mismatch_indices = _extract_raw_mismatch_positions(item)
         mismatch_set = set(mismatch_indices)
 
-        site_label = item.get("record_id") or f"Site #{index + 1}"
+        site_label = str(item.get("record_id") or f"Site #{index + 1}")
+        coord_parts: list[str] = []
+        chrom = item.get("chromosome") or item.get("chrom")
+        if item.get("start") is not None and item.get("end") is not None:
+            span = f"{item['start']}..{item['end']}"
+            if chrom is not None and str(chrom).strip():
+                coord_parts.append(f"{str(chrom).strip()}:{span}")
+            else:
+                coord_parts.append(span)
+        if item.get("strand") is not None and str(item["strand"]).strip():
+            coord_parts.append(f"strand {str(item['strand']).strip()}")
+        coord_suffix = f" ({', '.join(coord_parts)})" if coord_parts else ""
+
+        header_score_text = (
+            f"Severity Score: {sev_display}"
+            if _is_valid_number(sev_raw) or primary_score is None
+            else f"{primary_label} Score: {primary_score:.4f}"
+        )
         self.scoring_detail_header_widget.update(
-            f"[b]Selected Scored Site:[/b] {site_label} | Severity Score: {score_display}"
+            _bold_label(
+                "Selected Scored Site: ",
+                f"{rank_prefix} | {site_label}{coord_suffix} | {header_score_text}",
+            )
         )
 
-        target_text = Text("Target    : ", style="bold")
-        target_text.append(target_seq, style="cyan")
-        self.scoring_detail_target_widget.update(target_text)
+        if target_seq is not None:
+            self.scoring_detail_target_widget.update(
+                Content.assemble(("Target    : ", "bold"), (target_seq, "cyan"))
+            )
+        else:
+            self.scoring_detail_target_widget.update("[b]Target    :[/b] Not provided")
 
-        offtarget_text = Text("Off-Target: ", style="bold")
-        offtarget_text.append_text(_format_highlighted_sequence(offtarget_seq, mismatch_set))
-        self.scoring_detail_offtarget_widget.update(offtarget_text)
+        if offtarget_seq is not None:
+            self.scoring_detail_alignment_widget.update(
+                Content.assemble(
+                    ("Alignment : ", "bold"),
+                    _build_alignment_match_line(offtarget_seq, mismatch_set, target=target_seq),
+                )
+            )
+            self.scoring_detail_offtarget_widget.update(
+                Content.assemble(
+                    ("Off-Target: ", "bold"),
+                    _format_highlighted_sequence(offtarget_seq, mismatch_set),
+                )
+            )
+        else:
+            self.scoring_detail_alignment_widget.update("[b]Alignment :[/b] --")
+            self.scoring_detail_offtarget_widget.update("[b]Off-Target:[/b] Not available")
 
-        pos_suffix = (
-            f" (pos: [{', '.join(str(p) for p in mismatch_indices)}])"
-            if mismatch_indices
-            else ""
-        )
+        if mismatch_count is None:
+            mm_part = "Mismatches: Not available"
+            if mismatch_indices:
+                pos_0 = ", ".join(str(p) for p in mismatch_indices)
+                mm_part += f" (pos: [{pos_0}])"
+        elif mismatch_indices:
+            pos_0 = ", ".join(str(p) for p in mismatch_indices)
+            pos_1 = ", ".join(str(p + 1) for p in mismatch_indices)
+            mm_part = f"Mismatches: {mismatch_count} (pos: [{pos_0}] | 1-based: [{pos_1}])"
+        elif mismatch_count == 0:
+            mm_part = "Mismatches: 0 (Exact match)"
+        else:
+            mm_part = f"Mismatches: {mismatch_count} (positions not provided)"
+
         self.scoring_detail_pam_mismatch_widget.update(
-            f"[b]Mismatch & PAM:[/b] Mismatches: {mismatch_count}{pos_suffix} | PAM: {pam_display}"
+            _bold_label("Mismatch & PAM: ", f"{mm_part} | PAM: {pam_display}")
         )
 
-        score_parts = [f"Severity: {score_display}"]
+        score_parts = [f"Severity: {sev_display}"]
         for key, label in (
             ("cfd_score", "CFD"),
             ("mit_score", "MIT"),
             ("off_target_score", "Off-Target Score"),
+            ("score", "Score"),
+            ("risk_score", "Risk Score"),
+            ("composite_score", "Composite"),
+            ("total_score", "Total"),
         ):
             val = item.get(key)
-            if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
+            if _is_valid_number(val):
                 score_parts.append(f"{label}: {float(val):.4f}")
         for key, label in (
             ("severity_classification", "Classification"),
@@ -1111,19 +1661,124 @@ class ScoringResultsPanel(Container):
                 score_parts.append(f"{label}: {str(val).strip()}")
 
         self.scoring_detail_scores_widget.update(
-            f"[b]Calculated Scores:[/b] {' | '.join(score_parts)}"
+            _bold_label("Calculated Scores: ", " | ".join(score_parts))
         )
 
-    def update_scoring(self, results: list[dict]) -> None:
-        """Populate scoring summary, DataTable, and detail box, or restore empty state."""
+    def _populate_scoring_table(self) -> None:
+        """Populate the scoring DataTable rows from ``self._records`` when mounted."""
+        if not _has_active_app(self.scoring_table):
+            return
         self.ensure_columns()
         self.scoring_table.clear()
-        self._records = [dict(item) for item in results]
+        for item in self._records:
+            target_raw = item.get("target_sequence")
+            target_seq = (
+                str(target_raw).strip()
+                if target_raw is not None and str(target_raw).strip()
+                else "Not provided"
+            )
+            offtarget_raw = item.get("off_target_sequence")
+            offtarget_seq = (
+                str(offtarget_raw).strip()
+                if offtarget_raw is not None and str(offtarget_raw).strip()
+                else "Not available"
+            )
+            pam_display = _format_pam_display(item, include_score=False)
+
+            sev_raw = item.get("severity_score")
+            primary_score, primary_label = _extract_primary_score(item)
+            if _is_valid_number(sev_raw):
+                score_display = f"{float(sev_raw):.4f}"
+            elif primary_score is not None:
+                score_display = f"{primary_score:.4f} ({primary_label})"
+            else:
+                score_display = "Not available"
+
+            mm_count = _extract_mismatch_count(item)
+            mm_display = str(mm_count) if mm_count is not None else "Not available"
+
+            if offtarget_raw is not None and str(offtarget_raw).strip():
+                mismatch_indices = set(
+                    _resolve_mismatch_indices(
+                        offtarget_seq,
+                        mismatch_positions=item.get("mismatch_positions"),
+                        target_sequence=target_seq if target_raw is not None else None,
+                    )
+                )
+                formatted_offtarget: Content | str = _format_highlighted_sequence(
+                    offtarget_seq, mismatch_indices
+                )
+            else:
+                formatted_offtarget = Content.styled("Not available", "dim")
+
+            self.scoring_table.add_row(
+                target_seq,
+                formatted_offtarget,
+                mm_display,
+                pam_display,
+                score_display,
+            )
+
+    def update_scoring(
+        self,
+        results: list[dict],
+        *,
+        status: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Populate ranked scoring summary, DataTable, and detail box, or error/empty state."""
+        self._records = rank_scoring_results(results)
+
+        normalized_status = status.strip().lower() if isinstance(status, str) and status.strip() else None
+        err_text = error_message.strip() if isinstance(error_message, str) and error_message.strip() else None
 
         if not self._records:
-            self.scoring_status_widget.update(
-                "[b]Scoring Status:[/b] No scoring results available"
-            )
+            if _has_active_app(self.scoring_table):
+                self.ensure_columns()
+                self.scoring_table.clear()
+            if normalized_status == "failed" or (err_text is not None and normalized_status != "incomplete"):
+                detail_err = err_text or "Distributed task or scoring module failure."
+                self.scoring_status_widget.update(
+                    _bold_label("Scoring Status: ", f"Failed — {detail_err}")
+                )
+                self.scoring_error_widget.update(
+                    _bold_label("Error: ", detail_err)
+                )
+                self.scoring_error_widget.display = True
+                self.scoring_empty_widget.update(
+                    f"Scoring did not succeed: {detail_err}"
+                )
+                self._update_ranking_display([], failed=True)
+            elif normalized_status == "incomplete":
+                detail_warn = err_text or "Processing stopped before scoring results were collected."
+                self.scoring_status_widget.update(
+                    "[b]Scoring Status:[/b] Incomplete — no scoring results produced"
+                )
+                self.scoring_error_widget.update(
+                    _bold_label("Incomplete Results: ", detail_warn)
+                )
+                self.scoring_error_widget.display = True
+                self.scoring_empty_widget.update(detail_warn)
+                self._update_ranking_display([], failed=False)
+            elif normalized_status == "completed":
+                self.scoring_status_widget.update(
+                    "[b]Scoring Status:[/b] Completed — 0 off-target candidates found"
+                )
+                self.scoring_error_widget.update("")
+                self.scoring_error_widget.display = False
+                self.scoring_empty_widget.update(
+                    "Processing completed successfully with 0 off-target candidates found."
+                )
+                self._update_ranking_display([], failed=False)
+            else:
+                self.scoring_status_widget.update(
+                    "[b]Scoring Status:[/b] No scoring results available"
+                )
+                self.scoring_error_widget.update("")
+                self.scoring_error_widget.display = False
+                self.scoring_empty_widget.update(self._DEFAULT_EMPTY_TEXT)
+                self._update_ranking_display([], failed=False)
+
             self.scoring_summary_widget.update(
                 "[b]Scored Sites:[/b] 0 | [b]Mismatches:[/b] -- | [b]Max Severity:[/b] Not available"
             )
@@ -1131,57 +1786,94 @@ class ScoringResultsPanel(Container):
             self.clear_detail_view()
             return
 
-        mismatches = [int(item["mismatch_count"]) for item in self._records]
-        total_mm = sum(mismatches)
-        min_mm = min(mismatches)
-        max_mm = max(mismatches)
+        mismatches = [
+            mm for item in self._records if (mm := _extract_mismatch_count(item)) is not None
+        ]
+        if mismatches:
+            total_mm = sum(mismatches)
+            min_mm = min(mismatches)
+            max_mm = max(mismatches)
+            mm_summary = f"{total_mm} total ({min_mm}-{max_mm})"
+        else:
+            mm_summary = "Not available"
+
         numeric_scores = [
-            float(item["severity_score"])
+            score
             for item in self._records
-            if item["severity_score"] is not None
+            if (score := _extract_primary_score(item)[0]) is not None
         ]
         max_severity_str = (
             f"{max(numeric_scores):.4f}" if numeric_scores else "Not available"
         )
-        self.scoring_status_widget.update(
-            f"[b]Scoring Status:[/b] {len(self._records)} site(s) scored"
-        )
-        self.scoring_summary_widget.update(
-            f"[b]Scored Sites:[/b] {len(self._records)} | "
-            f"[b]Mismatches:[/b] {total_mm} total ({min_mm}-{max_mm}) | "
-            f"[b]Max Severity:[/b] {max_severity_str}"
-        )
-        self.scoring_empty_widget.display = False
 
-        for item in self._records:
-            target_seq = str(item["target_sequence"])
-            offtarget_seq = str(item["off_target_sequence"])
-            pam_raw = item["pam_info"]
-            pam_display = (
-                str(pam_raw).strip()
-                if pam_raw is not None and str(pam_raw).strip()
-                else "Unavailable"
-            )
-            score_raw = item["severity_score"]
-            score_display = (
-                f"{float(score_raw):.4f}" if score_raw is not None else "Not available"
-            )
-            mismatch_indices = set(
-                _resolve_mismatch_indices(
-                    offtarget_seq,
-                    mismatch_positions=item.get("mismatch_positions"),
-                    target_sequence=target_seq,
+        incomplete_items = sum(
+            1
+            for item in self._records
+            if _extract_primary_score(item)[0] is None
+            or _format_pam_display(item) == "Unavailable"
+            or _extract_mismatch_count(item) is None
+        )
+
+        if normalized_status == "failed" or err_text is not None:
+            banner_msg = err_text or "Partial results shown after task failure."
+            self.scoring_status_widget.update(
+                _bold_label(
+                    "Scoring Status: ",
+                    f"Incomplete (with errors) — {len(self._records)} site(s) loaded",
                 )
             )
-            formatted_offtarget = _format_highlighted_sequence(offtarget_seq, mismatch_indices)
-            self.scoring_table.add_row(
-                target_seq,
-                formatted_offtarget,
-                str(item["mismatch_count"]),
-                pam_display,
-                score_display,
+            self.scoring_error_widget.update(
+                _bold_label("Warning / Error: ", banner_msg)
             )
+            self.scoring_error_widget.display = True
+        elif incomplete_items > 0:
+            self.scoring_status_widget.update(
+                _bold_label(
+                    "Scoring Status: ",
+                    f"Incomplete scoring results — {len(self._records)} site(s) loaded "
+                    f"({incomplete_items} missing score, PAM, or mismatch info)",
+                )
+            )
+            self.scoring_error_widget.update(
+                _bold_label(
+                    "Incomplete Scoring Data: ",
+                    "Some candidates are missing score, PAM, or mismatch fields.",
+                )
+            )
+            self.scoring_error_widget.display = True
+        elif normalized_status == "incomplete":
+            self.scoring_status_widget.update(
+                _bold_label(
+                    "Scoring Status: ",
+                    f"Incomplete scoring results — {len(self._records)} partial site(s) loaded",
+                )
+            )
+            self.scoring_error_widget.update(
+                _bold_label(
+                    "Incomplete Scoring Data: ",
+                    "Incomplete processing; only partial scoring results were collected.",
+                )
+            )
+            self.scoring_error_widget.display = True
+        else:
+            self.scoring_status_widget.update(
+                _bold_label(
+                    "Scoring Status: ",
+                    f"{len(self._records)} site(s) scored and ranked",
+                )
+            )
+            self.scoring_error_widget.update("")
+            self.scoring_error_widget.display = False
 
+        self.scoring_summary_widget.update(
+            _bold_label(
+                "Scored Sites: ",
+                f"{len(self._records)} | Mismatches: {mm_summary} | Max Severity: {max_severity_str}",
+            )
+        )
+        self.scoring_empty_widget.display = False
+        self._update_ranking_display(self._records, failed=False)
+        self._populate_scoring_table()
         self.show_scoring_detail(0)
 
     def query_one(self, selector, *args, **kwargs):
@@ -1191,11 +1883,15 @@ class ScoringResultsPanel(Container):
         except Exception:
             mapping = {
                 "#scoring-status": self.scoring_status_widget,
+                "#scoring-error-banner": self.scoring_error_widget,
                 "#scoring-summary": self.scoring_summary_widget,
+                "#scoring-ranking-header": self.scoring_ranking_header_widget,
+                "#scoring-ranking-list": self.scoring_ranking_list_widget,
                 "#scoring-empty-state": self.scoring_empty_widget,
                 "#scoring-results-table": self.scoring_table,
                 "#scoring-detail-header": self.scoring_detail_header_widget,
                 "#scoring-detail-target": self.scoring_detail_target_widget,
+                "#scoring-detail-alignment": self.scoring_detail_alignment_widget,
                 "#scoring-detail-offtarget": self.scoring_detail_offtarget_widget,
                 "#scoring-detail-pam-mismatch": self.scoring_detail_pam_mismatch_widget,
                 "#scoring-detail-scores": self.scoring_detail_scores_widget,
@@ -1271,6 +1967,7 @@ class GeneWeaverApp(App):
         "Ready",
         "Scanning",
         "Completed",
+        "Incomplete",
         "Failed",
     }
 
@@ -1287,6 +1984,7 @@ class GeneWeaverApp(App):
         "Not started",
         "Running",
         "Completed",
+        "Incomplete",
         "Failed",
         "Unavailable",
     }
@@ -1415,6 +2113,13 @@ class GeneWeaverApp(App):
         margin-top: 1;
     }
 
+    .error-banner {
+        color: $error;
+        text-style: bold;
+        margin-top: 0;
+        margin-bottom: 1;
+    }
+
     #demo-data-label,
     #demo-label,
     .demo-data-label {
@@ -1433,6 +2138,7 @@ class GeneWeaverApp(App):
     }
 
     #alignment-detail-box,
+    #scoring-ranking-box,
     #scoring-detail-box {
         width: 100%;
         height: auto;
@@ -1466,6 +2172,8 @@ class GeneWeaverApp(App):
         self.active_worker_count: int | None = None
         self.worker_availability: str = "Not checked"
         self.distributed_progress: int | None = None
+        self.distributed_error_message: str | None = None
+        self.processing_error_message: str | None = None
         self._distributed_manually_updated: bool = False
         self.scoring_results: list[dict] = []
         self.project_status_panel = ProjectStatusPanel(id="project-status-panel")
@@ -1534,10 +2242,16 @@ class GeneWeaverApp(App):
         except Exception:
             if selector == "#scan-status" and hasattr(self, "project_status_panel"):
                 return self.project_status_panel.scan_status_widget
-            if selector == "#alignment-progress" and hasattr(self, "processing_info_panel"):
-                return self.processing_info_panel.progress_bar
-            if selector == "#label-progress" and hasattr(self, "processing_info_panel"):
-                return self.processing_info_panel.progress_label
+            if selector in (
+                "#alignment-progress",
+                "#label-progress",
+                "#status-genome-batch",
+                "#status-sequences-scanned",
+                "#status-targets-identified",
+                "#processing-status-message",
+                "#processing-error-message",
+            ) and hasattr(self, "processing_info_panel"):
+                return self.processing_info_panel.query_one(selector, *args, **kwargs)
             if selector == "#project-status-panel" and hasattr(self, "project_status_panel"):
                 return self.project_status_panel
             if selector == "#processing-info-panel" and hasattr(self, "processing_info_panel"):
@@ -1577,6 +2291,7 @@ class GeneWeaverApp(App):
                 "#distributed-progress-label",
                 "#distributed-progress-bar",
                 "#distributed-status-message",
+                "#distributed-error-message",
             ) and hasattr(self, "distributed_status_panel"):
                 return self.distributed_status_panel.query_one(selector, *args, **kwargs)
             if selector in (
@@ -1594,11 +2309,15 @@ class GeneWeaverApp(App):
                 return self.scoring_results_panel
             if selector in (
                 "#scoring-status",
+                "#scoring-error-banner",
                 "#scoring-summary",
+                "#scoring-ranking-header",
+                "#scoring-ranking-list",
                 "#scoring-empty-state",
                 "#scoring-results-table",
                 "#scoring-detail-header",
                 "#scoring-detail-target",
+                "#scoring-detail-alignment",
                 "#scoring-detail-offtarget",
                 "#scoring-detail-pam-mismatch",
                 "#scoring-detail-scores",
@@ -1771,14 +2490,15 @@ class GeneWeaverApp(App):
         except Exception:
             pass
 
-    def update_scan_status(self, status: str) -> None:
-        """Update the scan status component.
+    def update_scan_status(self, status: str, message: str | None = None) -> None:
+        """Update the scan status component and processing status display.
 
         Accepts only supported statuses:
         - Not started
         - Ready
         - Scanning
         - Completed
+        - Incomplete
         - Failed
 
         Raises:
@@ -1798,6 +2518,73 @@ class GeneWeaverApp(App):
             widget.update(f"[b]Scan status:[/b] {status}")
         except Exception:
             pass
+
+        msg_text = message.strip() if isinstance(message, str) and message.strip() else None
+        if status == "Failed":
+            err = msg_text or "Processing failed; check distributed task or scoring error details."
+            self.processing_error_message = err
+            self.processing_info_panel.update_processing_info(
+                status_message=f"Failed — {err}",
+                error_message=err,
+            )
+        elif status == "Incomplete":
+            warn = msg_text or "Processing finished with incomplete results."
+            self.processing_error_message = warn
+            self.processing_info_panel.update_processing_info(
+                status_message=f"Incomplete — {warn}",
+                error_message=warn,
+            )
+        elif status == "Completed":
+            self.processing_error_message = None
+            self.processing_info_panel.update_processing_info(
+                status_message=msg_text or "Completed successfully",
+                error_message="",
+            )
+        elif status == "Scanning":
+            self.processing_error_message = None
+            self.processing_info_panel.update_processing_info(
+                status_message=msg_text or "Scanning sequences...",
+                error_message="",
+            )
+        elif status == "Ready":
+            self.processing_error_message = None
+            self.processing_info_panel.update_processing_info(
+                status_message=msg_text or "Ready to start",
+                error_message="",
+            )
+        else:
+            self.processing_error_message = None
+            self.processing_info_panel.update_processing_info(
+                status_message=msg_text or "Not started",
+                error_message="",
+            )
+
+    def update_processing_status(
+        self,
+        *,
+        status: str | None = None,
+        message: str | None = None,
+        error_message: str | None = None,
+        genome_batch: str | None = None,
+        sequences_scanned: int | None = None,
+        targets_identified: int | None = None,
+    ) -> None:
+        """Update processing metadata, status messages, and error/warning banners."""
+        if status is not None:
+            self.update_scan_status(status, message=message)
+
+        if error_message is not None:
+            self.processing_error_message = (
+                error_message.strip() if error_message.strip() else None
+            )
+
+        self.processing_info_panel.update_processing_info(
+            status_message=message if status is None else None,
+            error_message=error_message,
+            genome_batch=genome_batch,
+            sequences_scanned=sequences_scanned,
+            targets_identified=targets_identified,
+        )
 
     def update_alignment_results(
         self,
@@ -1929,6 +2716,74 @@ class GeneWeaverApp(App):
 
         return tasks_text, pending_text, resolved_progress, progress_text
 
+    def _resolve_distributed_state_and_error(
+        self,
+        *,
+        state: str,
+        completed_tasks: int | None,
+        pending_tasks: int | None,
+        running_tasks: int | None,
+        failed_tasks: int | None,
+        total_tasks: int | None,
+        message: str | None,
+        error_message: str | None,
+    ) -> tuple[str, str | None, str | None]:
+        """Determine honest distributed state, message, and error banner without masking failures."""
+        msg_clean = str(message).strip() if message is not None and str(message).strip() else None
+        err_clean = (
+            str(error_message).strip()
+            if error_message is not None and str(error_message).strip()
+            else None
+        )
+
+        effective_state = state
+        has_failures = failed_tasks is not None and failed_tasks > 0
+        has_incomplete_counts = (
+            state == "Completed"
+            and total_tasks is not None
+            and total_tasks > 0
+            and completed_tasks is not None
+            and completed_tasks < total_tasks
+        )
+        has_pending_at_end = (
+            state == "Completed"
+            and pending_tasks is not None
+            and pending_tasks > 0
+        )
+
+        if has_failures:
+            if state == "Completed":
+                effective_state = "Incomplete" if (completed_tasks or 0) > 0 else "Failed"
+            if err_clean is None:
+                if (completed_tasks or 0) > 0:
+                    err_clean = (
+                        msg_clean
+                        or f"{failed_tasks} distributed task(s) failed ({completed_tasks} completed); results may be incomplete."
+                    )
+                else:
+                    err_clean = msg_clean or f"{failed_tasks} distributed task(s) failed."
+        elif state == "Completed" and err_clean is not None:
+            effective_state = "Incomplete" if (completed_tasks or 0) > 0 else "Failed"
+        elif has_incomplete_counts or has_pending_at_end:
+            effective_state = "Incomplete"
+            if err_clean is None:
+                if total_tasks is not None and completed_tasks is not None:
+                    err_clean = (
+                        msg_clean
+                        or f"Incomplete processing: {completed_tasks}/{total_tasks} task(s) completed."
+                    )
+                else:
+                    err_clean = msg_clean or "Incomplete processing: pending tasks remain."
+        elif state == "Failed":
+            if err_clean is None:
+                err_clean = msg_clean or "Distributed task execution failed."
+        elif state == "Incomplete":
+            if err_clean is None:
+                err_clean = msg_clean or "Distributed processing incomplete; partial results may exist."
+
+        resolved_message = msg_clean if msg_clean is not None else err_clean
+        return effective_state, resolved_message, err_clean
+
     def update_distributed_status(self, status: dict) -> None:
         """Update the distributed processing status panel from a scheduler status dict.
 
@@ -1948,6 +2803,7 @@ class GeneWeaverApp(App):
             - progress            : int | float | None (0..100)
             - scheduler_address   : str | None
             - message             : str | None
+            - error / error_message : str | None
         """
         if not isinstance(status, dict):
             raise ValueError(
@@ -1996,19 +2852,35 @@ class GeneWeaverApp(App):
                     f"'workers' must be a list/tuple/dict, int, or None, got {type(workers).__name__!r}"
                 )
 
+        running_tasks = status.get("running_tasks")
+        pending_tasks = status.get("pending_tasks")
+        completed_tasks = status.get("completed_tasks")
+        failed_tasks = status.get("failed_tasks")
+        total_tasks = status.get("total_tasks")
+
         tasks_text, pending_text, resolved_progress, progress_text = (
             self._format_distributed_task_and_progress(
-                running_tasks=status.get("running_tasks"),
-                pending_tasks=status.get("pending_tasks"),
-                completed_tasks=status.get("completed_tasks"),
-                failed_tasks=status.get("failed_tasks"),
-                total_tasks=status.get("total_tasks"),
+                running_tasks=running_tasks,
+                pending_tasks=pending_tasks,
+                completed_tasks=completed_tasks,
+                failed_tasks=failed_tasks,
+                total_tasks=total_tasks,
                 progress=status.get("progress"),
             )
         )
 
+        effective_state, resolved_message, error_banner = self._resolve_distributed_state_and_error(
+            state=state,
+            completed_tasks=completed_tasks,
+            pending_tasks=pending_tasks,
+            running_tasks=running_tasks,
+            failed_tasks=failed_tasks,
+            total_tasks=total_tasks,
+            message=status.get("message"),
+            error_message=status.get("error_message") or status.get("error"),
+        )
+
         scheduler_address = status.get("scheduler_address")
-        message = status.get("message")
 
         dask_text = "Available" if dask_available else "Unavailable"
         if not dask_available or not scheduler_available:
@@ -2035,8 +2907,8 @@ class GeneWeaverApp(App):
                 worker_availability = "Unavailable"
                 active_workers_str = "0"
 
-        if message is not None and str(message).strip():
-            details_text = str(message).strip()
+        if resolved_message is not None:
+            details_text = resolved_message
         elif not dask_available:
             details_text = "Dask unavailable"
         elif not scheduler_available:
@@ -2047,10 +2919,11 @@ class GeneWeaverApp(App):
         self._distributed_manually_updated = True
         self.dask_available = dask_available
         self.scheduler_available = scheduler_available
-        self.distributed_state = state
+        self.distributed_state = effective_state
         self.active_worker_count = active_workers_count
         self.worker_availability = worker_availability
         self.distributed_progress = resolved_progress
+        self.distributed_error_message = error_banner
 
         self.distributed_status_panel.update_status(
             dask_status=dask_text,
@@ -2059,12 +2932,13 @@ class GeneWeaverApp(App):
             active_workers_count=active_workers_str,
             workers_display=workers_text,
             worker_details=worker_details_text,
-            processing_state=state,
+            processing_state=effective_state,
             tasks_display=tasks_text,
             pending_tasks_display=pending_text,
             progress_value=resolved_progress,
             progress_display=progress_text,
             details=details_text,
+            error_message=error_banner,
         )
 
     def update_distributed_progress(
@@ -2077,11 +2951,13 @@ class GeneWeaverApp(App):
         progress: int | float | None = None,
         state: str | None = None,
         message: str | None = None,
+        error_message: str | None = None,
     ) -> None:
         """Incrementally update distributed sequence processing progress and task counts.
 
         Preserves existing Dask/scheduler/worker state while advancing progress.
         Handles missing progress values safely by displaying 'Not available'.
+        Flags task failures or incomplete counts rather than showing misleading completion.
         """
         target_state = self.distributed_state if state is None else state
         if not isinstance(target_state, str) or target_state not in self.SUPPORTED_DISTRIBUTED_STATES:
@@ -2101,35 +2977,60 @@ class GeneWeaverApp(App):
             )
         )
 
-        self._distributed_manually_updated = True
-        self.distributed_state = target_state
-        self.distributed_progress = resolved_progress
+        effective_state, resolved_message, error_banner = self._resolve_distributed_state_and_error(
+            state=target_state,
+            completed_tasks=completed_tasks,
+            pending_tasks=pending_tasks,
+            running_tasks=running_tasks,
+            failed_tasks=failed_tasks,
+            total_tasks=total_tasks,
+            message=message,
+            error_message=error_message,
+        )
 
-        details_text = str(message).strip() if message is not None and str(message).strip() else None
+        self._distributed_manually_updated = True
+        self.distributed_state = effective_state
+        self.distributed_progress = resolved_progress
+        self.distributed_error_message = error_banner
+
         self.distributed_status_panel.update_progress_only(
-            processing_state=target_state,
+            processing_state=effective_state,
             tasks_display=tasks_text,
             pending_tasks_display=pending_text,
             progress_value=resolved_progress,
             progress_display=progress_text,
-            details=details_text,
+            details=resolved_message,
+            error_message=error_banner,
         )
 
-    def update_scoring_results(self, results: list[dict]) -> None:
-        """Populate the Biological Scoring Results section from scoring module output.
+    def update_scoring_results(
+        self,
+        results: list[dict],
+        *,
+        status: str | None = None,
+        error_message: str | None = None,
+        allow_incomplete: bool = False,
+    ) -> None:
+        """Populate Biological Scoring & Off-Target Ranking from scoring module output.
 
-        Each dict must contain:
+        Each dict in strict mode (``allow_incomplete=False``) must contain:
             - target_sequence     : str — target CRISPR sequence
             - off_target_sequence : str — candidate off-target sequence
             - mismatch_count      : int — number of mismatches (>= 0)
             - pam_info            : str | None — PAM sequence or classification (e.g. 'NGG')
             - severity_score      : int | float | None — calculated severity score (>= 0)
 
-        Optional scoring fields (displayed verbatim only when supplied):
-            - cfd_score, mit_score, off_target_score, severity_classification,
-              risk_level, mismatch_positions, record_id
+        When ``allow_incomplete=True``, missing scoring keys are handled safely
+        without fabricating scores, and incomplete status is surfaced clearly.
 
-        Passing an empty list clears the scoring table and restores the empty state.
+        Optional scoring fields (displayed verbatim only when supplied):
+            - rank, cfd_score, mit_score, off_target_score, score,
+              severity_classification, risk_level, mismatch_positions,
+              record_id, pam_sequence, pam_type, pam_valid, pam_score,
+              start, end, strand
+
+        Passing an empty list clears the scoring table and restores the empty state
+        (or displays failure/incomplete/0-match status when ``status``/``error_message`` is supplied).
         """
         if not isinstance(results, (list, tuple)):
             raise ValueError(
@@ -2142,29 +3043,39 @@ class GeneWeaverApp(App):
                 raise ValueError(
                     f"Scoring result at index {idx} must be a dict, got {type(item).__name__!r}"
                 )
-            missing = _REQUIRED_SCORING_FIELDS - item.keys()
-            if missing:
-                raise ValueError(
-                    f"Scoring result at index {idx} is missing required fields: "
-                    f"{', '.join(sorted(missing))}"
-                )
 
-            target_seq = item["target_sequence"]
-            offtarget_seq = item["off_target_sequence"]
-            mismatch_count = item["mismatch_count"]
-            pam_info = item["pam_info"]
-            severity_score = item["severity_score"]
+            if allow_incomplete:
+                normalized = _normalize_scoring_item(item)
+                target_seq = normalized.get("target_sequence")
+                offtarget_seq = normalized.get("off_target_sequence")
+                mismatch_count = normalized.get("mismatch_count")
+                pam_info = normalized.get("pam_info")
+                severity_score = normalized.get("severity_score")
+            else:
+                missing = _REQUIRED_SCORING_FIELDS - item.keys()
+                if missing:
+                    raise ValueError(
+                        f"Scoring result at index {idx} is missing required fields: "
+                        f"{', '.join(sorted(missing))}"
+                    )
+                normalized = dict(item)
+                target_seq = normalized["target_sequence"]
+                offtarget_seq = normalized["off_target_sequence"]
+                mismatch_count = normalized["mismatch_count"]
+                pam_info = normalized["pam_info"]
+                severity_score = normalized["severity_score"]
 
-            if not isinstance(target_seq, str) or not target_seq.strip():
-                raise ValueError(f"Scoring result at index {idx} has invalid 'target_sequence'.")
-            if not isinstance(offtarget_seq, str) or not offtarget_seq.strip():
-                raise ValueError(f"Scoring result at index {idx} has invalid 'off_target_sequence'.")
-            if isinstance(mismatch_count, bool) or not isinstance(mismatch_count, int) or mismatch_count < 0:
-                raise ValueError(
-                    f"Scoring result at index {idx} 'mismatch_count' must be a non-negative integer."
-                )
-            if pam_info is not None and (not isinstance(pam_info, str) or not pam_info.strip()):
-                raise ValueError(f"Scoring result at index {idx} has invalid 'pam_info'.")
+                if not isinstance(target_seq, str) or not target_seq.strip():
+                    raise ValueError(f"Scoring result at index {idx} has invalid 'target_sequence'.")
+                if not isinstance(offtarget_seq, str) or not offtarget_seq.strip():
+                    raise ValueError(f"Scoring result at index {idx} has invalid 'off_target_sequence'.")
+                if isinstance(mismatch_count, bool) or not isinstance(mismatch_count, int) or mismatch_count < 0:
+                    raise ValueError(
+                        f"Scoring result at index {idx} 'mismatch_count' must be a non-negative integer."
+                    )
+                if pam_info is not None and (not isinstance(pam_info, str) or not pam_info.strip()):
+                    raise ValueError(f"Scoring result at index {idx} has invalid 'pam_info'.")
+
             if severity_score is not None and (
                 isinstance(severity_score, bool)
                 or not isinstance(severity_score, (int, float))
@@ -2174,10 +3085,244 @@ class GeneWeaverApp(App):
                 raise ValueError(
                     f"Scoring result at index {idx} 'severity_score' must be a non-negative finite number."
                 )
-            validated.append(dict(item))
+            validated.append(normalized)
 
-        self.scoring_results = validated
-        self.scoring_results_panel.update_scoring(validated)
+        ranked = rank_scoring_results(validated)
+        self.scoring_results = ranked
+        self.scoring_results_panel.update_scoring(
+            ranked,
+            status=status,
+            error_message=error_message,
+        )
+
+    def update_pipeline_results(self, pipeline_result: dict) -> None:
+        """Connect dashboard panels to actual pipeline, distributed, and scoring results.
+
+        Handles complete success, empty candidate sets, incomplete/partial results,
+        and distributed task or scoring failures without displaying misleading success states.
+        """
+        if not isinstance(pipeline_result, dict):
+            raise ValueError(
+                f"update_pipeline_results expects a dict, got {type(pipeline_result).__name__!r}"
+            )
+
+        raw_status = pipeline_result.get("status") or pipeline_result.get("state")
+        raw_status_norm = str(raw_status).strip().lower() if raw_status is not None else ""
+        error_msg = pipeline_result.get("error_message") or pipeline_result.get("error")
+        err_clean = str(error_msg).strip() if error_msg is not None and str(error_msg).strip() else None
+        msg = pipeline_result.get("message")
+        msg_clean = str(msg).strip() if msg is not None and str(msg).strip() else None
+
+        distributed_payload = (
+            pipeline_result.get("distributed_status")
+            or pipeline_result.get("distributed")
+        )
+        completed_tasks = pipeline_result.get("completed_tasks")
+        pending_tasks = pipeline_result.get("pending_tasks")
+        running_tasks = pipeline_result.get("running_tasks")
+        failed_tasks = pipeline_result.get("failed_tasks")
+        total_tasks = pipeline_result.get("total_tasks")
+
+        dist_raw_state = ""
+        dist_msg_clean: str | None = None
+        if isinstance(distributed_payload, dict):
+            if completed_tasks is None:
+                completed_tasks = distributed_payload.get("completed_tasks")
+            if pending_tasks is None:
+                pending_tasks = distributed_payload.get("pending_tasks")
+            if running_tasks is None:
+                running_tasks = distributed_payload.get("running_tasks")
+            if failed_tasks is None:
+                failed_tasks = distributed_payload.get("failed_tasks")
+            if total_tasks is None:
+                total_tasks = distributed_payload.get("total_tasks")
+            if distributed_payload.get("state") is not None:
+                dist_raw_state = str(distributed_payload.get("state")).strip().lower()
+            dist_err = distributed_payload.get("error_message") or distributed_payload.get("error")
+            if err_clean is None and dist_err is not None and str(dist_err).strip():
+                err_clean = str(dist_err).strip()
+            dist_msg = distributed_payload.get("message")
+            if dist_msg is not None and str(dist_msg).strip():
+                dist_msg_clean = str(dist_msg).strip()
+
+        scoring_raw = None
+        for key in ("scoring_results", "scored_candidates", "off_target_candidates", "candidates"):
+            if key in pipeline_result and pipeline_result[key] is not None:
+                scoring_raw = pipeline_result[key]
+                break
+
+        alignment_raw = (
+            pipeline_result.get("alignment_results")
+            or pipeline_result.get("alignments")
+        )
+        target_seq = pipeline_result.get("target_sequence")
+
+        has_scoring_items = isinstance(scoring_raw, (list, tuple)) and len(scoring_raw) > 0
+        has_failed_tasks = isinstance(failed_tasks, int) and not isinstance(failed_tasks, bool) and failed_tasks > 0
+        has_completed_tasks = isinstance(completed_tasks, int) and not isinstance(completed_tasks, bool) and completed_tasks > 0
+        has_incomplete_counts = (
+            isinstance(total_tasks, int)
+            and not isinstance(total_tasks, bool)
+            and total_tasks > 0
+            and isinstance(completed_tasks, int)
+            and not isinstance(completed_tasks, bool)
+            and completed_tasks < total_tasks
+        )
+        has_pending_tasks = isinstance(pending_tasks, int) and not isinstance(pending_tasks, bool) and pending_tasks > 0
+
+        if raw_status_norm in ("failed", "error") or dist_raw_state == "failed":
+            outcome = "incomplete" if (has_scoring_items and has_completed_tasks) else "failed"
+        elif raw_status_norm in ("incomplete", "partial") or dist_raw_state == "incomplete":
+            outcome = "incomplete"
+        elif has_failed_tasks:
+            outcome = "incomplete" if (has_completed_tasks or has_scoring_items) else "failed"
+        elif err_clean is not None:
+            outcome = "incomplete" if has_scoring_items else "failed"
+        elif raw_status_norm in ("running", "scanning", "in_progress") or dist_raw_state == "running":
+            outcome = "running"
+        elif has_incomplete_counts or has_pending_tasks:
+            outcome = "incomplete"
+        elif raw_status_norm in ("completed", "complete", "success", "succeeded", ""):
+            outcome = "completed"
+        else:
+            outcome = "completed"
+
+        if outcome == "failed":
+            scan_state = "Failed"
+            effective_err = err_clean or msg_clean or dist_msg_clean or "Pipeline execution failed."
+            dist_state = "Failed"
+        elif outcome == "incomplete":
+            scan_state = "Incomplete"
+            if err_clean:
+                effective_err = err_clean
+            elif has_failed_tasks:
+                effective_err = (
+                    msg_clean
+                    or dist_msg_clean
+                    or f"Incomplete results: {failed_tasks} task(s) failed ({completed_tasks or 0} completed)."
+                )
+            elif has_incomplete_counts:
+                effective_err = (
+                    msg_clean
+                    or dist_msg_clean
+                    or f"Incomplete results: {completed_tasks}/{total_tasks} task(s) completed."
+                )
+            else:
+                effective_err = msg_clean or dist_msg_clean or "Pipeline produced incomplete results."
+            dist_state = "Incomplete"
+        elif outcome == "running":
+            scan_state = "Scanning"
+            effective_err = None
+            dist_state = "Running"
+        else:
+            scan_state = "Completed"
+            effective_err = None
+            dist_state = "Completed"
+
+        if isinstance(distributed_payload, dict):
+            dist_copy = dict(distributed_payload)
+            if _REQUIRED_DISTRIBUTED_FIELDS.issubset(dist_copy.keys()):
+                if effective_err and not dist_copy.get("error_message") and not dist_copy.get("error"):
+                    dist_copy["error_message"] = effective_err
+                if outcome in ("failed", "incomplete") and dist_copy.get("state") == "Completed":
+                    dist_copy["state"] = dist_state
+                self.update_distributed_status(dist_copy)
+            else:
+                self.update_distributed_progress(
+                    completed_tasks=completed_tasks,
+                    pending_tasks=pending_tasks,
+                    running_tasks=running_tasks,
+                    failed_tasks=failed_tasks,
+                    total_tasks=total_tasks,
+                    progress=distributed_payload.get("progress"),
+                    state=dist_state,
+                    message=msg_clean,
+                    error_message=effective_err,
+                )
+        elif any(
+            v is not None
+            for v in (completed_tasks, pending_tasks, running_tasks, failed_tasks, total_tasks)
+        ):
+            self.update_distributed_progress(
+                completed_tasks=completed_tasks,
+                pending_tasks=pending_tasks,
+                running_tasks=running_tasks,
+                failed_tasks=failed_tasks,
+                total_tasks=total_tasks,
+                progress=pipeline_result.get("progress"),
+                state=dist_state,
+                message=msg_clean,
+                error_message=effective_err,
+            )
+
+        if isinstance(alignment_raw, (list, tuple)):
+            if all(isinstance(r, dict) and _REQUIRED_RESULT_FIELDS.issubset(r.keys()) for r in alignment_raw):
+                self.update_alignment_results(list(alignment_raw), target_sequence=target_seq)
+
+        if scoring_raw is not None:
+            self.update_scoring_results(
+                list(scoring_raw),
+                status=outcome,
+                error_message=effective_err,
+                allow_incomplete=True,
+            )
+        elif outcome in ("failed", "incomplete"):
+            self.update_scoring_results(
+                [],
+                status=outcome,
+                error_message=effective_err,
+                allow_incomplete=True,
+            )
+
+        # Check whether scoring itself flagged missing fields on an otherwise completed run
+        if outcome == "completed" and self.scoring_results:
+            has_incomplete_scoring = any(
+                _extract_primary_score(item)[0] is None
+                or _format_pam_display(item) == "Unavailable"
+                or _extract_mismatch_count(item) is None
+                for item in self.scoring_results
+            )
+            if has_incomplete_scoring:
+                outcome = "incomplete"
+                scan_state = "Incomplete"
+                effective_err = (
+                    "Scoring output contains candidates missing score, PAM, or mismatch fields."
+                )
+
+        progress_val = pipeline_result.get("progress")
+        if progress_val is None and outcome == "completed":
+            progress_val = 100
+        if (
+            progress_val is not None
+            and not isinstance(progress_val, bool)
+            and isinstance(progress_val, int)
+            and 0 <= progress_val <= 100
+        ):
+            self.update_scan_progress(progress_val)
+
+        genome_batch = pipeline_result.get("genome_batch") or pipeline_result.get("genome_file")
+        sequences_scanned = pipeline_result.get("sequences_scanned")
+        targets_identified = pipeline_result.get("targets_identified")
+        if targets_identified is None and scoring_raw is not None:
+            targets_identified = len(self.scoring_results)
+
+        status_msg = msg_clean
+        if status_msg is None:
+            if outcome == "completed":
+                status_msg = f"Completed successfully — {len(self.scoring_results)} candidate(s) processed"
+            elif outcome == "running":
+                status_msg = "Pipeline running..."
+            else:
+                status_msg = effective_err
+
+        self.update_processing_status(
+            status=scan_state,
+            message=status_msg,
+            error_message=effective_err if effective_err is not None else "",
+            genome_batch=str(genome_batch) if genome_batch is not None else None,
+            sequences_scanned=sequences_scanned if isinstance(sequences_scanned, int) and not isinstance(sequences_scanned, bool) else None,
+            targets_identified=targets_identified if isinstance(targets_identified, int) and not isinstance(targets_identified, bool) else None,
+        )
 
     def clear_scoring_results(self) -> None:
         """Clear scoring results and restore the empty state."""

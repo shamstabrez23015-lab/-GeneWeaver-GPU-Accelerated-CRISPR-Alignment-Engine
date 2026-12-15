@@ -1020,3 +1020,145 @@ def test_integration_week3_day2_workers_progress_and_scoring_workflow() -> None:
             )
 
     _run(_inner())
+
+
+def test_integration_week3_day3_pipeline_ranking_incomplete_and_failure_flow() -> None:
+    """Verify Day 3 end-to-end pipeline status, off-target ranking, candidate details, and error handling."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(110, 42)) as pilot:
+            # Phase 1: Successful distributed pipeline + scoring results (unsorted input)
+            app.update_pipeline_results(
+                {
+                    "status": "completed",
+                    "genome_batch": "hg38_chr17.fa",
+                    "sequences_scanned": 2500,
+                    "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                    "distributed_status": {
+                        "dask_available": True,
+                        "scheduler_available": True,
+                        "state": "Completed",
+                        "workers": ["gpu-worker-1", "gpu-worker-2"],
+                        "running_tasks": 0,
+                        "pending_tasks": 0,
+                        "completed_tasks": 8,
+                        "failed_tasks": 0,
+                        "total_tasks": 8,
+                    },
+                    "scoring_results": [
+                        {
+                            "record_id": "OFF-LOW",
+                            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                            "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+                            "mismatch_count": 3,
+                            "mismatch_positions": [1, 8, 20],
+                            "pam_info": "NGG (GGG)",
+                            "severity_score": 0.18,
+                        },
+                        {
+                            "record_id": "OFF-HIGH",
+                            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                            "mismatch_count": 1,
+                            "mismatch_positions": [8],
+                            "pam_info": "NGG (TGG)",
+                            "pam_valid": True,
+                            "severity_score": 0.87,
+                            "cfd_score": 0.90,
+                        },
+                    ],
+                }
+            )
+
+            assert app.scan_status == "Completed"
+            assert app.scan_progress == 100
+            assert app.query_one("#processing-error-message", Label).display is False
+            assert app.query_one("#scoring-error-banner", Label).display is False
+            assert "hg38_chr17.fa" in str(
+                app.query_one("#status-genome-batch", Label).render()
+            )
+            assert "2500" in str(
+                app.query_one("#status-sequences-scanned", Label).render()
+            )
+
+            # Highest scoring candidate is ranked #1
+            ranking_txt = str(app.query_one("#scoring-ranking-list", Label).render())
+            assert "#1 OFF-HIGH" in ranking_txt
+            assert "#2 OFF-LOW" in ranking_txt
+            assert ranking_txt.index("#1 OFF-HIGH") < ranking_txt.index("#2 OFF-LOW")
+            assert "Rank #1 of 2" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+
+            # Phase 2: Incomplete results (partial distributed failures + missing scoring fields)
+            app.update_pipeline_results(
+                {
+                    "status": "completed",  # misleading caller status; must be flagged Incomplete
+                    "distributed_status": {
+                        "dask_available": True,
+                        "scheduler_available": True,
+                        "state": "Completed",
+                        "workers": ["gpu-worker-1"],
+                        "running_tasks": 0,
+                        "pending_tasks": 0,
+                        "completed_tasks": 5,
+                        "failed_tasks": 3,
+                        "total_tasks": 8,
+                    },
+                    "scoring_results": [
+                        {
+                            "record_id": "PARTIAL-1",
+                            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                            "mismatch_count": 1,
+                            "pam_info": None,
+                            "severity_score": None,
+                        }
+                    ],
+                }
+            )
+
+            assert app.scan_status == "Incomplete"
+            assert app.distributed_state == "Incomplete"
+            assert app.query_one("#processing-error-message", Label).display is True
+            assert app.query_one("#distributed-error-message", Label).display is True
+            assert app.query_one("#scoring-error-banner", Label).display is True
+            assert "3 task(s) failed" in str(
+                app.query_one("#processing-error-message", Label).render()
+            )
+
+            # Phase 3: Complete distributed task failure clears previous results and surfaces error
+            app.update_pipeline_results(
+                {
+                    "status": "failed",
+                    "error_message": "All Dask workers lost GPU memory during alignment",
+                    "distributed_status": {
+                        "dask_available": True,
+                        "scheduler_available": True,
+                        "state": "Failed",
+                        "workers": [],
+                        "running_tasks": 0,
+                        "pending_tasks": 0,
+                        "completed_tasks": 0,
+                        "failed_tasks": 8,
+                        "total_tasks": 8,
+                        "error_message": "All Dask workers lost GPU memory during alignment",
+                    },
+                }
+            )
+
+            assert app.scan_status == "Failed"
+            assert app.distributed_state == "Failed"
+            assert app.query_one("#scoring-results-table", DataTable).row_count == 0
+            assert app.query_one("#scoring-empty-state", Label).display is True
+            assert "All Dask workers lost GPU memory during alignment" in str(
+                app.query_one("#scoring-error-banner", Label).render()
+            )
+            assert "All Dask workers lost GPU memory during alignment" in str(
+                app.query_one("#distributed-error-message", Label).render()
+            )
+            assert "All Dask workers lost GPU memory during alignment" in str(
+                app.query_one("#processing-error-message", Label).render()
+            )
+
+    _run(_inner())
