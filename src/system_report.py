@@ -125,10 +125,51 @@ def _validate_gpu_diagnostics(diag: dict) -> dict:
     return summary
 
 
+def _validate_distributed_results(dist: dict) -> dict:
+    """Validate and sanitize distributed Dask execution summary dictionary."""
+    if not isinstance(dist, dict):
+        raise ValueError(f"distributed_results must be a dict, got {type(dist).__name__}.")
+
+    count_fields = (
+        "total_tasks",
+        "completed_tasks",
+        "recovered_tasks",
+        "failed_tasks",
+        "missing_tasks",
+    )
+    for field in count_fields:
+        if field in dist and dist[field] is not None:
+            val = dist[field]
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                raise ValueError(f"{field} must be a non-negative integer, got {val}.")
+
+    failed = dist.get("failed_tasks", 0) or 0
+    missing = dist.get("missing_tasks", 0) or 0
+    partial_failure = bool(dist.get("partial_failure", (failed > 0 or missing > 0)))
+    is_complete = bool(dist.get("is_complete", not partial_failure))
+
+    return {
+        "status": str(dist.get("status", "Completed" if not partial_failure else "CompletedWithErrors")),
+        "execution_mode": dist.get("execution_mode"),
+        "fallback_used": bool(dist.get("fallback_used", False)),
+        "total_tasks": dist.get("total_tasks", 0),
+        "completed_tasks": dist.get("completed_tasks", 0),
+        "recovered_tasks": dist.get("recovered_tasks", 0),
+        "failed_tasks": failed,
+        "missing_tasks": missing,
+        "partial_failure": partial_failure,
+        "is_complete": is_complete,
+        "incomplete_records": list(dist.get("incomplete_records", [])),
+        "errors": list(dist.get("errors", [])),
+        "message": str(dist.get("message", "")),
+    }
+
+
 def generate_system_report(
     benchmark_results: Optional[Dict[str, Any]] = None,
     memory_estimate: Optional[Dict[str, Any]] = None,
     gpu_diagnostics: Optional[Dict[str, Any]] = None,
+    distributed_results: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Generate a consolidated system report from benchmark, memory, and GPU diagnostics.
 
@@ -140,12 +181,14 @@ def generate_system_report(
         benchmark_results: Dictionary containing CPU vs GPU alignment benchmark data.
         memory_estimate: Dictionary containing theoretical buffer and chunk memory estimates.
         gpu_diagnostics: Dictionary containing device presence and memory metrics.
+        distributed_results: Optional dictionary summarizing Dask distributed task execution.
 
     Returns:
         A structured dictionary containing:
             - benchmark_summary (dict or None): Performance and speedup statistics.
             - memory_estimation_summary (dict or None): Theoretical memory requirements.
             - gpu_diagnostics_summary (dict or None): GPU device status and memory stats.
+            - distributed_execution_summary (dict or None): Dask execution & recovery summary.
             - overall_system_status (dict): Overall system readiness state and explanation.
 
     Raises:
@@ -154,24 +197,35 @@ def generate_system_report(
     bench_clean = _validate_benchmark_results(benchmark_results) if benchmark_results is not None else None
     mem_clean = _validate_memory_estimate(memory_estimate) if memory_estimate is not None else None
     gpu_clean = _validate_gpu_diagnostics(gpu_diagnostics) if gpu_diagnostics is not None else None
+    dist_clean = _validate_distributed_results(distributed_results) if distributed_results is not None else None
 
     # Determine overall system readiness
     is_ready = True
     status = "ready"
     reasons = []
 
-    if bench_clean is None and mem_clean is None and gpu_clean is None:
+    if bench_clean is None and mem_clean is None and gpu_clean is None and dist_clean is None:
         is_ready = False
         status = "unconfigured"
         reasons.append("No subsystem diagnostics or benchmarks provided.")
     else:
+        # Check distributed execution failures first so incomplete alignments are never hidden
+        if dist_clean is not None and dist_clean["partial_failure"]:
+            is_ready = False
+            status = "distributed_failures_detected"
+            reasons.append(
+                f"Distributed execution recorded {dist_clean['failed_tasks']} failed and "
+                f"{dist_clean['missing_tasks']} missing task(s); results may be incomplete."
+            )
+
         # Check GPU availability
         gpu_avail_diag = gpu_clean["available"] if gpu_clean is not None else None
         gpu_avail_bench = bench_clean["gpu_available"] if bench_clean is not None else None
 
         if gpu_avail_diag is False or gpu_avail_bench is False:
             is_ready = False
-            status = "cpu_only"
+            if status == "ready":
+                status = "cpu_only"
             reasons.append("GPU is unavailable; system can only operate in CPU-only mode.")
 
         # Check alignment parity if GPU ran
@@ -182,7 +236,8 @@ def generate_system_report(
                 reasons.append("Alignment results mismatch between CPU and GPU.")
             elif bench_clean["gpu_available"] and bench_clean["gpu_average_seconds"] is None:
                 is_ready = False
-                status = "gpu_benchmark_incomplete"
+                if status == "ready":
+                    status = "gpu_benchmark_incomplete"
                 reasons.append("GPU was marked available but GPU benchmark execution was not completed.")
 
         # Check for missing critical sections
@@ -207,6 +262,7 @@ def generate_system_report(
         "benchmark_summary": bench_clean,
         "memory_estimation_summary": mem_clean,
         "gpu_diagnostics_summary": gpu_clean,
+        "distributed_execution_summary": dist_clean,
         "overall_system_status": {
             "ready": is_ready,
             "status": status,

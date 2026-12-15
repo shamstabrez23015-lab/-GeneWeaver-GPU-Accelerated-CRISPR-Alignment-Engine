@@ -16,7 +16,9 @@ try:
         shutdown_dask_scheduler,
     )
     from src.distributed_workload import prepare_workload_chunks, process_sequence_chunk
+    from src.memory_audit import estimate_alignment_memory
     from src.models import AlignmentMatch
+    from src.system_report import generate_system_report
 except (ImportError, ModuleNotFoundError):
     from alignment_report import flatten_alignment_results, summarize_alignment_results
     from config import DEFAULT_CHUNK_SIZE, DEFAULT_MAX_MISMATCHES, DaskSchedulerConfig
@@ -28,7 +30,9 @@ except (ImportError, ModuleNotFoundError):
         shutdown_dask_scheduler,
     )
     from distributed_workload import prepare_workload_chunks, process_sequence_chunk
+    from memory_audit import estimate_alignment_memory
     from models import AlignmentMatch
+    from system_report import generate_system_report
 
 logger = logging.getLogger(__name__)
 

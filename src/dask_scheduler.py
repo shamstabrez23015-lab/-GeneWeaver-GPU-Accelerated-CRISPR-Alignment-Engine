@@ -92,6 +92,8 @@ class DaskSchedulerManager:
         self.client: Any = None
         self.mode: str = "uninitialized"
         self.last_error: Optional[str] = None
+        self.submitted_task_count: int = 0
+        self.submission_error_count: int = 0
 
     @property
     def is_active(self) -> bool:
@@ -102,6 +104,80 @@ class DaskSchedulerManager:
     def is_cpu_fallback(self) -> bool:
         """Return True if the manager is operating in CPU fallback mode."""
         return self.mode == "cpu_fallback"
+
+    def check_health(self) -> dict[str, Any]:
+        """Inspect scheduler connectivity and worker availability safely.
+
+        Returns:
+            dict: Health snapshot with keys:
+                - healthy (bool): True if ready to execute tasks.
+                - mode (str): Current manager mode.
+                - worker_count (int): Available workers (0 in CPU fallback/inactive).
+                - reason (str or None): Explanation when unhealthy or degraded.
+        """
+        if self.mode == "cpu_fallback":
+            return {
+                "healthy": True,
+                "mode": self.mode,
+                "worker_count": 0,
+                "reason": self.last_error,
+            }
+
+        if not self.is_active:
+            return {
+                "healthy": False,
+                "mode": self.mode,
+                "worker_count": 0,
+                "reason": f"Scheduler is not active (current mode: '{self.mode}').",
+            }
+
+        try:
+            info = self.client.scheduler_info()
+            workers = info.get("workers", {}) if isinstance(info, dict) else {}
+            worker_count = len(workers)
+        except Exception as err:
+            return {
+                "healthy": False,
+                "mode": self.mode,
+                "worker_count": 0,
+                "reason": f"Scheduler communication error: {err}",
+            }
+
+        if worker_count < 1:
+            return {
+                "healthy": False,
+                "mode": self.mode,
+                "worker_count": 0,
+                "reason": "No Dask workers are currently available.",
+            }
+
+        return {
+            "healthy": True,
+            "mode": self.mode,
+            "worker_count": worker_count,
+            "reason": None,
+        }
+
+    def recover_to_cpu_fallback(self, reason: str) -> dict[str, Any]:
+        """Transition an unhealthy Dask session to CPU fallback mode if permitted.
+
+        Args:
+            reason: Description of the scheduler or worker failure.
+
+        Returns:
+            Updated scheduler status dictionary.
+
+        Raises:
+            RuntimeError: If ``config.allow_cpu_fallback`` is False.
+        """
+        self._cleanup_handles()
+        self.last_error = reason
+        if self.config.allow_cpu_fallback:
+            self.mode = "cpu_fallback"
+            logger.warning("%s Transitioning to CPU fallback mode.", reason)
+            return self.get_status()
+        self.mode = "failed"
+        raise RuntimeError(reason)
 
     def __enter__(self) -> "DaskSchedulerManager":
         self.start()
@@ -237,6 +313,8 @@ class DaskSchedulerManager:
             "scheduler_address": scheduler_address,
             "config": self.config.to_dict(),
             "last_error": self.last_error,
+            "submitted_task_count": self.submitted_task_count,
+            "submission_error_count": self.submission_error_count,
             "message": message,
         }
 
@@ -260,9 +338,16 @@ class DaskSchedulerManager:
             raise ValueError(f"Submitted task must be callable, got {type(func).__name__}.")
 
         if self.is_active:
-            return self.client.submit(func, *args, **kwargs)
+            try:
+                future = self.client.submit(func, *args, **kwargs)
+                self.submitted_task_count += 1
+                return future
+            except Exception:
+                self.submission_error_count += 1
+                raise
 
         if self.mode == "cpu_fallback":
+            self.submitted_task_count += 1
             try:
                 return LocalFuture(value=func(*args, **kwargs))
             except Exception as err:
