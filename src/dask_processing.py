@@ -288,6 +288,122 @@ def partition_workload_for_dask(
     return all_chunks
 
 
+def plan_balanced_chunk_distribution(
+    workload_chunks: list[dict[str, Any]],
+    workers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Assign sequence chunks across available workers using LPT load balancing.
+
+    Assigns chunks in descending order of sequence length to the worker with the
+    lowest current normalized load (assigned base pairs divided by thread count),
+    avoiding overloading a single worker with all large chunks while preserving
+    each chunk's ``task_id`` for ordered result reassembly.
+
+    Args:
+        workload_chunks: Partitioned chunk dictionaries.
+        workers: Worker detail dictionaries from ``DaskSchedulerManager.get_worker_details()``.
+
+    Returns:
+        Dictionary containing:
+            - assignments (dict[int, str]): Mapping of chunk list index -> worker address.
+            - worker_loads (dict[str, int]): Total assigned base pairs per worker.
+            - worker_chunk_counts (dict[str, int]): Number of chunks assigned per worker.
+    """
+    if not workload_chunks or not workers:
+        return {
+            "assignments": {},
+            "worker_loads": {w["worker"]: 0 for w in workers if isinstance(w, dict) and "worker" in w},
+            "worker_chunk_counts": {w["worker"]: 0 for w in workers if isinstance(w, dict) and "worker" in w},
+        }
+
+    valid_workers: list[tuple[str, int]] = []
+    for w in workers:
+        if isinstance(w, dict) and isinstance(w.get("worker"), str) and w["worker"]:
+            raw_threads = w.get("nthreads")
+            threads = raw_threads if isinstance(raw_threads, int) and not isinstance(raw_threads, bool) and raw_threads > 0 else 1
+            valid_workers.append((w["worker"], threads))
+
+    if not valid_workers:
+        return {"assignments": {}, "worker_loads": {}, "worker_chunk_counts": {}}
+
+    worker_loads: dict[str, int] = {addr: 0 for addr, _ in valid_workers}
+    worker_chunk_counts: dict[str, int] = {addr: 0 for addr, _ in valid_workers}
+    worker_threads: dict[str, int] = dict(valid_workers)
+
+    # Sort chunk indices by descending sequence length (Longest Processing Time First)
+    indexed_lengths = sorted(
+        enumerate(workload_chunks),
+        key=lambda pair: (-len(pair[1].get("sequence", "")) if isinstance(pair[1], dict) else 0, pair[0]),
+    )
+
+    assignments: dict[int, str] = {}
+    for orig_idx, chunk in indexed_lengths:
+        seq_len = len(chunk.get("sequence", "")) if isinstance(chunk, dict) else 0
+        # Pick worker with minimal normalized load (bases / nthreads), breaking ties by chunk count
+        target_worker = min(
+            worker_loads.keys(),
+            key=lambda addr: (
+                worker_loads[addr] / worker_threads[addr],
+                worker_chunk_counts[addr],
+                addr,
+            ),
+        )
+        assignments[orig_idx] = target_worker
+        worker_loads[target_worker] += seq_len
+        worker_chunk_counts[target_worker] += 1
+
+    return {
+        "assignments": assignments,
+        "worker_loads": worker_loads,
+        "worker_chunk_counts": worker_chunk_counts,
+    }
+
+
+def monitor_distributed_workload(
+    scheduler: DaskSchedulerManager,
+    submitted_tasks: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Inspect live worker availability and task execution progress via Dask."""
+    if not isinstance(scheduler, DaskSchedulerManager):
+        raise ValueError(
+            f"scheduler must be a DaskSchedulerManager, got {type(scheduler).__name__}."
+        )
+    return scheduler.get_workload_monitor_snapshot(submitted_tasks)
+
+
+def _submit_chunk_with_optional_worker(
+    scheduler: DaskSchedulerManager,
+    chunk_task: dict[str, Any],
+    cleaned_guide: str,
+    max_mismatches: int,
+    aligner: Optional[Callable[[str, str, int], list[AlignmentMatch]]],
+    assigned_worker: Optional[str],
+) -> Any:
+    """Submit one chunk task, passing Dask worker affinity only when supported."""
+    if assigned_worker is not None and scheduler.is_active:
+        try:
+            return scheduler.submit(
+                process_sequence_chunk,
+                chunk_task,
+                cleaned_guide,
+                max_mismatches,
+                aligner,
+                workers=[assigned_worker],
+                allow_other_workers=True,
+            )
+        except TypeError:
+            # Fallback if a custom/mocked Dask client does not accept worker-placement kwargs
+            pass
+
+    return scheduler.submit(
+        process_sequence_chunk,
+        chunk_task,
+        cleaned_guide,
+        max_mismatches,
+        aligner,
+    )
+
+
 def submit_distributed_alignment_tasks(
     scheduler: DaskSchedulerManager,
     workload_chunks: list[dict[str, Any]],
@@ -295,24 +411,14 @@ def submit_distributed_alignment_tasks(
     max_mismatches: int = DEFAULT_MAX_MISMATCHES,
     aligner: Optional[Callable[[str, str, int], list[AlignmentMatch]]] = None,
     fallback_to_cpu_on_error: Optional[bool] = None,
+    balance_workload: bool = True,
 ) -> list[dict[str, Any]]:
-    """Submit partitioned sequence chunks to Dask workers with failure handling.
+    """Submit partitioned sequence chunks to Dask workers with load balancing and failure handling.
 
     Uses the existing ``DaskSchedulerManager`` and its ``DaskSchedulerConfig``.
-    Supports local distributed execution, remote clusters, and CPU fallback
-    if task submission fails and fallback is enabled.
-
-    Args:
-        scheduler: Started ``DaskSchedulerManager`` instance.
-        workload_chunks: Partitioned chunk dictionaries from ``partition_workload_for_dask``.
-        guide_sequence: Query CRISPR guide DNA sequence.
-        max_mismatches: Maximum allowable base mismatches (default: 3).
-        aligner: Optional custom alignment function matching ``find_off_targets``.
-        fallback_to_cpu_on_error: Override ``scheduler.config.allow_cpu_fallback``
-            when handling individual task submission errors.
-
-    Returns:
-        List of submission tracking dictionaries preserving input chunk order.
+    Performs upfront scheduler health & worker inspection once per batch, balances
+    chunks across available workers, supports local distributed execution, and
+    handles unavailable workers or submission errors safely.
     """
     if not isinstance(scheduler, DaskSchedulerManager):
         raise ValueError(
@@ -344,35 +450,80 @@ def submit_distributed_alignment_tasks(
         else bool(fallback_to_cpu_on_error)
     )
 
-    submissions: list[dict[str, Any]] = []
-
+    # Validate all chunks upfront before contacting workers
     for idx, chunk_task in enumerate(workload_chunks):
         if not isinstance(chunk_task, dict) or "sequence" not in chunk_task or "start" not in chunk_task:
             raise ValueError(
                 f"Workload chunk at index {idx} is malformed; expected dict with 'sequence' and 'start'."
             )
 
+    # Check scheduler & worker health once for the batch to avoid per-chunk RPC overhead
+    unavailable_reason: Optional[str] = None
+    workers: list[dict[str, Any]] = []
+    if scheduler.is_active:
+        health = scheduler.check_health()
+        if not health["healthy"]:
+            unavailable_reason = health["reason"] or "Dask workers are unavailable."
+            if use_cpu_fallback:
+                scheduler.recover_to_cpu_fallback(unavailable_reason)
+        else:
+            workers = scheduler.get_worker_details()
+
+    # Plan balanced worker assignments when multiple Dask workers are available
+    assignments: dict[int, str] = {}
+    if balance_workload and scheduler.is_active and len(workers) > 1:
+        plan = plan_balanced_chunk_distribution(workload_chunks, workers)
+        assignments = plan["assignments"]
+    elif scheduler.is_active and len(workers) == 1:
+        only_worker = workers[0]["worker"]
+        assignments = {idx: only_worker for idx in range(len(workload_chunks))}
+
+    submissions: list[dict[str, Any]] = []
+
+    for idx, chunk_task in enumerate(workload_chunks):
         task_id = chunk_task.get("task_id", idx)
         record_id = chunk_task.get("record_id", "record_0")
         chunk_id = chunk_task.get("chunk_id", idx)
         start = chunk_task["start"]
         end = chunk_task.get("end", start + len(chunk_task["sequence"]))
+        assigned_worker = assignments.get(idx)
+
+        base_meta = {
+            "task_id": task_id,
+            "record_id": record_id,
+            "chunk_id": chunk_id,
+            "start": start,
+            "end": end,
+            "assigned_worker": assigned_worker,
+            "estimated_load_bases": len(chunk_task["sequence"]),
+            "chunk_task": chunk_task,
+            "guide_sequence": cleaned_guide,
+            "max_mismatches": max_mismatches,
+            "aligner": aligner,
+            "attempts": 1,
+        }
+
+        if unavailable_reason is not None and not scheduler.is_cpu_fallback:
+            submissions.append({
+                **base_meta,
+                "future": None,
+                "status": "submission_failed",
+                "error": unavailable_reason,
+            })
+            continue
 
         try:
-            future = scheduler.submit(
-                process_sequence_chunk,
-                chunk_task,
-                cleaned_guide,
-                max_mismatches,
-                aligner,
+            future = _submit_chunk_with_optional_worker(
+                scheduler=scheduler,
+                chunk_task=chunk_task,
+                cleaned_guide=cleaned_guide,
+                max_mismatches=max_mismatches,
+                aligner=aligner,
+                assigned_worker=assigned_worker,
             )
             status = "cpu_fallback" if isinstance(future, LocalFuture) else "submitted"
             submissions.append({
-                "task_id": task_id,
-                "record_id": record_id,
-                "chunk_id": chunk_id,
-                "start": start,
-                "end": end,
+                **base_meta,
                 "future": future,
                 "status": status,
                 "error": None,
@@ -394,22 +545,15 @@ def submit_distributed_alignment_tasks(
                     fallback_future = LocalFuture(error=cpu_err)
 
                 submissions.append({
-                    "task_id": task_id,
-                    "record_id": record_id,
-                    "chunk_id": chunk_id,
-                    "start": start,
-                    "end": end,
+                    **base_meta,
+                    "assigned_worker": "cpu_fallback",
                     "future": fallback_future,
                     "status": "cpu_fallback_after_error",
                     "error": str(err),
                 })
             else:
                 submissions.append({
-                    "task_id": task_id,
-                    "record_id": record_id,
-                    "chunk_id": chunk_id,
-                    "start": start,
-                    "end": end,
+                    **base_meta,
                     "future": None,
                     "status": "submission_failed",
                     "error": str(err),
@@ -432,38 +576,94 @@ def _resolve_single_future(scheduler: DaskSchedulerManager, future: Any) -> Any:
     raise RuntimeError("Task future is invalid or missing result() method.")
 
 
+def _is_valid_chunk_payload(payload: Any) -> bool:
+    """Check whether a resolved task payload contains valid match output."""
+    return (
+        isinstance(payload, dict)
+        and "matches" in payload
+        and payload["matches"] is not None
+        and isinstance(payload["matches"], (list, tuple))
+    )
+
+
+def _attempt_task_recovery(
+    scheduler: DaskSchedulerManager,
+    task_entry: dict[str, Any],
+    max_retries: int,
+    recover_with_cpu: bool,
+) -> tuple[bool, Any, Optional[str], str]:
+    """Attempt bounded Dask retries and optional CPU re-execution for a failed task.
+
+    Never fabricates alignment results; only returns True when actual computation
+    succeeds and yields a valid chunk payload.
+    """
+    chunk_task = task_entry.get("chunk_task")
+    guide_sequence = task_entry.get("guide_sequence")
+    max_mismatches = task_entry.get("max_mismatches", DEFAULT_MAX_MISMATCHES)
+    aligner = task_entry.get("aligner")
+
+    if not isinstance(chunk_task, dict) or not isinstance(guide_sequence, str):
+        return False, None, None, "missing_chunk_context"
+
+    last_err: Optional[str] = None
+
+    # 1. Bounded retries on Dask workers when scheduler is healthy
+    if max_retries > 0 and scheduler.is_active:
+        health = scheduler.check_health()
+        if health["healthy"]:
+            for _ in range(max_retries):
+                task_entry["attempts"] = task_entry.get("attempts", 1) + 1
+                try:
+                    retry_fut = scheduler.submit(
+                        process_sequence_chunk,
+                        chunk_task,
+                        guide_sequence,
+                        max_mismatches,
+                        aligner,
+                    )
+                    retry_res = _resolve_single_future(scheduler, retry_fut)
+                    if _is_valid_chunk_payload(retry_res):
+                        task_entry["future"] = retry_fut
+                        task_entry["status"] = "completed"
+                        return True, retry_res, None, "recovered_dask_retry"
+                    last_err = "Retry returned missing or malformed result payload."
+                except Exception as retry_exc:
+                    last_err = str(retry_exc)
+        else:
+            last_err = health["reason"]
+
+    # 2. Optional CPU re-execution recovery when permitted
+    if recover_with_cpu and scheduler.config.allow_cpu_fallback:
+        task_entry["attempts"] = task_entry.get("attempts", 1) + 1
+        try:
+            cpu_res = process_sequence_chunk(
+                chunk_task, guide_sequence, max_mismatches, aligner
+            )
+            if _is_valid_chunk_payload(cpu_res):
+                task_entry["future"] = LocalFuture(value=cpu_res)
+                task_entry["status"] = "recovered_cpu"
+                return True, cpu_res, None, "recovered_cpu"
+            last_err = "CPU recovery returned malformed result payload."
+        except Exception as cpu_exc:
+            last_err = str(cpu_exc)
+
+    return False, None, last_err, "unrecovered"
+
+
 def collect_distributed_alignment_results(
     scheduler: DaskSchedulerManager,
     submitted_tasks: list[dict[str, Any]],
     deduplicate: bool = True,
     fail_on_error: bool = False,
+    max_retries: int = 0,
+    recover_with_cpu: bool = False,
 ) -> dict[str, Any]:
-    """Collect results from distributed tasks, preserving order and handling failures.
+    """Collect results from distributed tasks with batch optimization, ordering, and recovery.
 
-    Gathers per-task outputs safely so an individual failed or missing task does
-    not crash collection of healthy chunks. Produces record-grouped results,
-    flattened dashboard rows, and alignment summary metrics ready for the
-    existing GeneWeaver alignment pipeline.
-
-    Args:
-        scheduler: ``DaskSchedulerManager`` used for the tasks.
-        submitted_tasks: List of submission dicts from ``submit_distributed_alignment_tasks``.
-        deduplicate: Remove duplicate boundary matches across overlapping chunks.
-        fail_on_error: If True, raise ``RuntimeError`` when any task failed or is missing.
-
-    Returns:
-        Dictionary containing:
-            - records (list[dict]): ``[{"record_id": ..., "matches": [AlignmentMatch, ...]}]``
-            - flattened_matches (list[dict]): Output of ``flatten_alignment_results(records)``
-            - summary (dict): Output of ``summarize_alignment_results(records)``
-            - chunk_results (list[dict]): Ordered per-chunk execution records
-            - total_tasks (int)
-            - completed_tasks (int)
-            - failed_tasks (int)
-            - missing_tasks (int)
-            - errors (list[dict])
-            - partial_failure (bool)
-            - status (str): ``"Completed"``, ``"CompletedWithErrors"``, ``"Failed"``, or ``"Empty"``
+    Optimizes collection by gathering all Dask futures in a single batched RPC
+    when healthy, automatically falling back to per-task isolation if any task in
+    the batch fails or errors. Preserves original sequence/chunk order, tracks
+    per-record completeness, and never fabricates results on failure.
     """
     if not isinstance(scheduler, DaskSchedulerManager):
         raise ValueError(
@@ -473,6 +673,8 @@ def collect_distributed_alignment_results(
         raise ValueError(
             f"submitted_tasks must be a list, got {type(submitted_tasks).__name__}."
         )
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}.")
 
     if not submitted_tasks:
         empty_records: list[dict[str, Any]] = []
@@ -483,11 +685,18 @@ def collect_distributed_alignment_results(
             "chunk_results": [],
             "total_tasks": 0,
             "completed_tasks": 0,
+            "recovered_tasks": 0,
             "failed_tasks": 0,
             "missing_tasks": 0,
             "errors": [],
             "partial_failure": False,
+            "is_complete": True,
+            "record_statuses": {},
+            "successful_records": [],
+            "incomplete_records": [],
+            "worker_monitoring": scheduler.get_workload_monitor_snapshot([]),
             "status": "Empty",
+            "message": "No distributed tasks were submitted.",
         }
 
     ordered_tasks = sorted(
@@ -495,16 +704,53 @@ def collect_distributed_alignment_results(
         key=lambda pair: pair[1].get("task_id", pair[0]) if isinstance(pair[1], dict) else pair[0],
     )
 
+    # Batch gather optimization: resolve all Dask futures in one round-trip when possible
+    batch_results_by_pos: dict[int, Any] = {}
+    if scheduler.is_active:
+        dask_positions: list[int] = []
+        dask_futures: list[Any] = []
+        for pos, (_, entry) in enumerate(ordered_tasks):
+            if isinstance(entry, dict):
+                fut = entry.get("future")
+                if fut is not None and not isinstance(fut, LocalFuture):
+                    dask_positions.append(pos)
+                    dask_futures.append(fut)
+
+        if dask_futures:
+            try:
+                gathered_batch = scheduler.gather(dask_futures)
+                if len(gathered_batch) == len(dask_futures):
+                    for pos, val in zip(dask_positions, gathered_batch):
+                        batch_results_by_pos[pos] = val
+            except Exception as batch_err:
+                logger.warning(
+                    "Batched Dask gather failed (%s); falling back to per-task isolation.",
+                    batch_err,
+                )
+
     chunk_results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     grouped: dict[str, list[AlignmentMatch]] = {}
     record_order: list[str] = []
+    record_counts: dict[str, dict[str, int]] = {}
 
     completed_tasks = 0
+    recovered_tasks = 0
     failed_tasks = 0
     missing_tasks = 0
 
-    for idx, task_entry in ordered_tasks:
+    def _ensure_record(rec_id: str) -> None:
+        if rec_id not in grouped:
+            grouped[rec_id] = []
+            record_order.append(rec_id)
+            record_counts[rec_id] = {
+                "completed": 0,
+                "recovered": 0,
+                "failed": 0,
+                "missing": 0,
+            }
+
+    for pos, (idx, task_entry) in enumerate(ordered_tasks):
         if not isinstance(task_entry, dict):
             missing_tasks += 1
             err_msg = f"Malformed submission entry at index {idx}: expected dict."
@@ -522,85 +768,105 @@ def collect_distributed_alignment_results(
         chunk_id = task_entry.get("chunk_id", idx)
         future = task_entry.get("future")
 
-        if record_id not in grouped:
-            grouped[record_id] = []
-            record_order.append(record_id)
+        _ensure_record(record_id)
+
+        resolved_payload: Any = None
+        initial_error: Optional[str] = None
+        failure_stage = "execution"
+        is_missing_issue = False
 
         if future is None:
             if task_entry.get("status") == "submission_failed":
-                failed_tasks += 1
-                err_msg = task_entry.get("error") or "Task submission failed."
-                stage = "submission"
+                initial_error = task_entry.get("error") or "Task submission failed."
+                failure_stage = "submission"
             else:
-                missing_tasks += 1
-                err_msg = task_entry.get("error") or "Task future is missing."
-                stage = "collection"
+                initial_error = task_entry.get("error") or "Task future is missing."
+                failure_stage = "collection"
+                is_missing_issue = True
+        else:
+            try:
+                if pos in batch_results_by_pos:
+                    candidate = batch_results_by_pos[pos]
+                else:
+                    candidate = _resolve_single_future(scheduler, future)
 
-            errors.append({
-                "task_id": task_id,
-                "record_id": record_id,
-                "chunk_id": chunk_id,
-                "stage": stage,
-                "error": err_msg,
-            })
-            chunk_results.append({
-                "task_id": task_id,
-                "record_id": record_id,
-                "chunk_id": chunk_id,
-                "start": task_entry.get("start", 0),
-                "end": task_entry.get("end", 0),
-                "matches": [],
-                "status": "failed" if stage == "submission" else "missing",
-                "error": err_msg,
-            })
-            continue
+                if _is_valid_chunk_payload(candidate):
+                    resolved_payload = candidate
+                else:
+                    initial_error = "Task returned missing or malformed result payload."
+                    failure_stage = "collection"
+                    is_missing_issue = True
+            except Exception as err:
+                initial_error = str(err)
+                failure_stage = "execution"
 
-        try:
-            res = _resolve_single_future(scheduler, future)
-            if not isinstance(res, dict) or "matches" not in res or res["matches"] is None:
-                missing_tasks += 1
-                err_msg = "Task returned missing or malformed result payload."
-                errors.append({
-                    "task_id": task_id,
-                    "record_id": record_id,
-                    "chunk_id": chunk_id,
-                    "stage": "collection",
-                    "error": err_msg,
-                })
+        # Attempt bounded retry / optional CPU recovery if the initial execution failed
+        if resolved_payload is None and (max_retries > 0 or recover_with_cpu):
+            recovered_ok, rec_payload, rec_err, rec_kind = _attempt_task_recovery(
+                scheduler=scheduler,
+                task_entry=task_entry,
+                max_retries=max_retries,
+                recover_with_cpu=recover_with_cpu,
+            )
+            if recovered_ok:
+                matches = list(rec_payload["matches"])
+                grouped[record_id].extend(matches)
+                completed_tasks += 1
+                recovered_tasks += 1
+                record_counts[record_id]["completed"] += 1
+                record_counts[record_id]["recovered"] += 1
                 chunk_results.append({
                     "task_id": task_id,
                     "record_id": record_id,
                     "chunk_id": chunk_id,
-                    "start": task_entry.get("start", 0),
-                    "end": task_entry.get("end", 0),
-                    "matches": [],
-                    "status": "missing",
-                    "error": err_msg,
+                    "start": rec_payload.get("start", task_entry.get("start", 0)),
+                    "end": rec_payload.get("end", task_entry.get("end", 0)),
+                    "matches": matches,
+                    "status": rec_kind,
+                    "error": None,
                 })
                 continue
+            if rec_err:
+                initial_error = f"{initial_error} (recovery failed: {rec_err})"
 
-            matches = list(res["matches"])
+        if resolved_payload is not None:
+            matches = list(resolved_payload["matches"])
             grouped[record_id].extend(matches)
             completed_tasks += 1
+            record_counts[record_id]["completed"] += 1
+            final_status = (
+                "cpu_fallback"
+                if task_entry.get("status") in ("cpu_fallback", "cpu_fallback_after_error")
+                else "completed"
+            )
+            task_entry["status"] = final_status
             chunk_results.append({
                 "task_id": task_id,
                 "record_id": record_id,
                 "chunk_id": chunk_id,
-                "start": res.get("start", task_entry.get("start", 0)),
-                "end": res.get("end", task_entry.get("end", 0)),
+                "start": resolved_payload.get("start", task_entry.get("start", 0)),
+                "end": resolved_payload.get("end", task_entry.get("end", 0)),
                 "matches": matches,
-                "status": "completed",
+                "status": final_status,
                 "error": None,
             })
-        except Exception as err:
-            failed_tasks += 1
-            err_msg = str(err)
+        else:
+            if is_missing_issue:
+                missing_tasks += 1
+                record_counts[record_id]["missing"] += 1
+                chunk_status = "missing"
+            else:
+                failed_tasks += 1
+                record_counts[record_id]["failed"] += 1
+                chunk_status = "failed"
+                task_entry["status"] = "failed"
+
             errors.append({
                 "task_id": task_id,
                 "record_id": record_id,
                 "chunk_id": chunk_id,
-                "stage": "execution",
-                "error": err_msg,
+                "stage": failure_stage,
+                "error": initial_error,
             })
             chunk_results.append({
                 "task_id": task_id,
@@ -609,8 +875,8 @@ def collect_distributed_alignment_results(
                 "start": task_entry.get("start", 0),
                 "end": task_entry.get("end", 0),
                 "matches": [],
-                "status": "failed",
-                "error": err_msg,
+                "status": chunk_status,
+                "error": initial_error,
             })
 
     if fail_on_error and (failed_tasks > 0 or missing_tasks > 0):
@@ -620,6 +886,10 @@ def collect_distributed_alignment_results(
         )
 
     records: list[dict[str, Any]] = []
+    record_statuses: dict[str, dict[str, Any]] = {}
+    successful_records: list[str] = []
+    incomplete_records: list[str] = []
+
     for rec_id in record_order:
         matches = sorted(grouped[rec_id], key=lambda m: (m.start, m.end))
         if deduplicate and matches:
@@ -637,15 +907,51 @@ def collect_distributed_alignment_results(
             "matches": matches,
         })
 
+        counts = record_counts[rec_id]
+        rec_complete = (counts["failed"] == 0 and counts["missing"] == 0)
+        if rec_complete:
+            rec_state = "completed"
+            successful_records.append(rec_id)
+        elif counts["completed"] > 0:
+            rec_state = "partial"
+            incomplete_records.append(rec_id)
+        else:
+            rec_state = "failed"
+            incomplete_records.append(rec_id)
+
+        record_statuses[rec_id] = {
+            "record_id": rec_id,
+            "complete": rec_complete,
+            "completed_chunks": counts["completed"],
+            "recovered_chunks": counts["recovered"],
+            "failed_chunks": counts["failed"],
+            "missing_chunks": counts["missing"],
+            "status": rec_state,
+        }
+
     total_tasks = len(submitted_tasks)
     partial_failure = (failed_tasks > 0 or missing_tasks > 0)
+    is_complete = not partial_failure
 
     if not partial_failure:
         overall_status = "Completed"
+        message = f"All {completed_tasks} distributed task(s) completed successfully."
+        if recovered_tasks > 0:
+            message += f" ({recovered_tasks} recovered)."
     elif completed_tasks > 0:
         overall_status = "CompletedWithErrors"
+        message = (
+            f"Partial completion: {completed_tasks}/{total_tasks} task(s) succeeded, "
+            f"{failed_tasks} failed, {missing_tasks} missing. Incomplete records: {incomplete_records}."
+        )
     else:
         overall_status = "Failed"
+        message = (
+            f"All {total_tasks} distributed task(s) failed or returned missing results "
+            f"({failed_tasks} failed, {missing_tasks} missing)."
+        )
+
+    worker_monitoring = scheduler.get_workload_monitor_snapshot(submitted_tasks)
 
     return {
         "records": records,
@@ -654,11 +960,18 @@ def collect_distributed_alignment_results(
         "chunk_results": chunk_results,
         "total_tasks": total_tasks,
         "completed_tasks": completed_tasks,
+        "recovered_tasks": recovered_tasks,
         "failed_tasks": failed_tasks,
         "missing_tasks": missing_tasks,
         "errors": errors,
         "partial_failure": partial_failure,
+        "is_complete": is_complete,
+        "record_statuses": record_statuses,
+        "successful_records": successful_records,
+        "incomplete_records": incomplete_records,
+        "worker_monitoring": worker_monitoring,
         "status": overall_status,
+        "message": message,
     }
 
 
@@ -673,12 +986,11 @@ def execute_distributed_sequence_alignment(
     chunker: Optional[Callable[[str, int, int], list[Any]]] = None,
     default_record_id: str = "record_0",
     fail_on_error: bool = False,
+    max_retries: int = 0,
+    recover_with_cpu: bool = False,
+    balance_workload: bool = True,
 ) -> dict[str, Any]:
-    """Run Day 2 Dask partitioning, task submission, and result collection end to end.
-
-    Reuses ``DaskSchedulerConfig``, ``DaskSchedulerManager``, and the existing
-    alignment/reporting interfaces while keeping CPU fallback available.
-    """
+    """Run Dask partitioning, balanced submission, monitoring, and collection end to end."""
     if isinstance(max_mismatches, bool) or not isinstance(max_mismatches, int) or max_mismatches < 0:
         raise ValueError(f"max_mismatches must be a non-negative integer, got {max_mismatches!r}.")
 
@@ -696,8 +1008,20 @@ def execute_distributed_sequence_alignment(
         )
     )
 
+    # Track any empty-sequence record dictionaries so record order and zero-match entries stay intact
+    empty_record_ids: list[str] = []
+    if not isinstance(sequences_or_records, (str, bytes, dict)) and isinstance(sequences_or_records, Iterable):
+        materialized = list(sequences_or_records)
+        for item in materialized:
+            if isinstance(item, dict) and isinstance(item.get("record_id"), str) and isinstance(item.get("sequence"), str):
+                if not validate_dna_sequence(item["sequence"]):
+                    empty_record_ids.append(item["record_id"])
+        partition_input: Any = materialized
+    else:
+        partition_input = sequences_or_records
+
     workload_chunks = partition_workload_for_dask(
-        inputs=sequences_or_records,
+        inputs=partition_input,
         chunk_size=chunk_size,
         guide_length=len(cleaned_guide),
         config=effective_config,
@@ -716,18 +1040,182 @@ def execute_distributed_sequence_alignment(
             guide_sequence=cleaned_guide,
             max_mismatches=max_mismatches,
             aligner=aligner,
+            balance_workload=balance_workload,
         )
         collected = collect_distributed_alignment_results(
             scheduler=active_scheduler,
             submitted_tasks=submissions,
             deduplicate=True,
             fail_on_error=fail_on_error,
+            max_retries=max_retries,
+            recover_with_cpu=recover_with_cpu,
         )
-        collected["execution_mode"] = scheduler_status["mode"]
-        collected["fallback_used"] = scheduler_status["fallback_active"]
-        collected["scheduler_status"] = scheduler_status
+
+        # Preserve empty-sequence records if any were supplied alongside non-empty records
+        if empty_record_ids:
+            existing_ids = {r["record_id"] for r in collected["records"]}
+            for empty_id in empty_record_ids:
+                if empty_id not in existing_ids:
+                    collected["records"].append({"record_id": empty_id, "matches": []})
+                    collected["record_statuses"][empty_id] = {
+                        "record_id": empty_id,
+                        "complete": True,
+                        "completed_chunks": 0,
+                        "recovered_chunks": 0,
+                        "failed_chunks": 0,
+                        "missing_chunks": 0,
+                        "status": "completed",
+                    }
+                    collected["successful_records"].append(empty_id)
+            collected["flattened_matches"] = flatten_alignment_results(collected["records"])
+            collected["summary"] = summarize_alignment_results(collected["records"])
+
+        post_status = active_scheduler.get_status()
+        collected["execution_mode"] = post_status["mode"]
+        collected["fallback_used"] = post_status["fallback_active"]
+        collected["scheduler_status"] = post_status
         collected["chunk_count"] = len(workload_chunks)
+        collected["load_balance_summary"] = {
+            "balanced": balance_workload,
+            "per_worker_assigned_tasks": collected["worker_monitoring"]["per_worker_assigned_tasks"],
+        }
         return collected
     finally:
         if owns_scheduler:
             shutdown_dask_scheduler(active_scheduler)
+
+
+def integrate_distributed_results_with_pipeline(
+    distributed_outcome: dict[str, Any],
+    parsed_records: Optional[list[dict[str, Any]]] = None,
+    memory_estimate: Optional[dict[str, Any]] = None,
+    benchmark_results: Optional[dict[str, Any]] = None,
+    gpu_diagnostics: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Format collected distributed results into the standard GeneWeaver pipeline payload.
+
+    Preserves record order, ``AlignmentMatch`` structures, and task failure status
+    so downstream consumers (such as ``system_report`` and ``dashboard``) can
+    distinguish complete vs incomplete alignments cleanly.
+    """
+    if not isinstance(distributed_outcome, dict) or "records" not in distributed_outcome:
+        raise ValueError(
+            "distributed_outcome must be a result dict returned by collect_distributed_alignment_results()."
+        )
+
+    records_matches = distributed_outcome["records"]
+    flattened = distributed_outcome.get("flattened_matches")
+    if flattened is None:
+        flattened = flatten_alignment_results(records_matches)
+
+    summary = distributed_outcome.get("summary")
+    if summary is None:
+        summary = summarize_alignment_results(records_matches)
+
+    system_report = generate_system_report(
+        benchmark_results=benchmark_results,
+        memory_estimate=memory_estimate,
+        gpu_diagnostics=gpu_diagnostics,
+        distributed_results=distributed_outcome,
+    )
+
+    task_status_summary = {
+        "total_tasks": distributed_outcome.get("total_tasks", 0),
+        "completed_tasks": distributed_outcome.get("completed_tasks", 0),
+        "recovered_tasks": distributed_outcome.get("recovered_tasks", 0),
+        "failed_tasks": distributed_outcome.get("failed_tasks", 0),
+        "missing_tasks": distributed_outcome.get("missing_tasks", 0),
+        "partial_failure": distributed_outcome.get("partial_failure", False),
+        "is_complete": distributed_outcome.get("is_complete", True),
+        "successful_records": list(distributed_outcome.get("successful_records", [])),
+        "incomplete_records": list(distributed_outcome.get("incomplete_records", [])),
+        "record_statuses": dict(distributed_outcome.get("record_statuses", {})),
+        "errors": list(distributed_outcome.get("errors", [])),
+    }
+
+    return {
+        "records": parsed_records if parsed_records is not None else records_matches,
+        "cpu_results": records_matches,
+        "distributed_results": records_matches,
+        "flattened_results": flattened,
+        "alignment_summary": summary,
+        "task_status_summary": task_status_summary,
+        "worker_monitoring": distributed_outcome.get("worker_monitoring"),
+        "memory_estimate": memory_estimate,
+        "benchmark_results": benchmark_results,
+        "gpu_diagnostics": gpu_diagnostics,
+        "system_report": system_report,
+        "status": distributed_outcome.get("status", "Completed"),
+        "is_complete": distributed_outcome.get("is_complete", True),
+        "execution_mode": distributed_outcome.get("execution_mode"),
+        "fallback_used": distributed_outcome.get("fallback_used", False),
+        "message": distributed_outcome.get("message", ""),
+    }
+
+
+def run_distributed_pipeline_stage(
+    records: list[dict[str, Any]],
+    guide_sequence: str,
+    max_mismatches: int = DEFAULT_MAX_MISMATCHES,
+    chunk_size: Optional[int] = None,
+    config: Optional[DaskSchedulerConfig | dict[str, Any]] = None,
+    scheduler: Optional[DaskSchedulerManager] = None,
+    max_retries: int = 0,
+    recover_with_cpu: bool = False,
+    fail_on_error: bool = False,
+    benchmark_results: Optional[dict[str, Any]] = None,
+    gpu_diagnostics: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Execute distributed alignment over parsed FASTA records and integrate pipeline outputs."""
+    if not isinstance(records, list):
+        raise ValueError(f"records must be a list of FASTA record dicts, got {type(records).__name__}.")
+
+    cleaned_guide = validate_dna_sequence(guide_sequence)
+    if not cleaned_guide:
+        raise ValueError("Guide sequence cannot be empty.")
+
+    effective_chunk_size = (
+        chunk_size
+        if chunk_size is not None
+        else (
+            scheduler.config.chunk_size
+            if scheduler is not None
+            else (
+                config.chunk_size
+                if isinstance(config, DaskSchedulerConfig)
+                else DEFAULT_CHUNK_SIZE
+            )
+        )
+    )
+
+    distributed_outcome = execute_distributed_sequence_alignment(
+        sequences_or_records=records,
+        guide_sequence=cleaned_guide,
+        max_mismatches=max_mismatches,
+        chunk_size=effective_chunk_size,
+        config=config,
+        scheduler=scheduler,
+        fail_on_error=fail_on_error,
+        max_retries=max_retries,
+        recover_with_cpu=recover_with_cpu,
+    )
+
+    combined_seq = "".join(
+        validate_dna_sequence(r["sequence"])
+        for r in records
+        if isinstance(r, dict) and isinstance(r.get("sequence"), str)
+    )
+    memory_estimate = estimate_alignment_memory(
+        genome_sequence=combined_seq,
+        guide_sequence=cleaned_guide,
+        chunk_size=effective_chunk_size,
+        bytes_per_base=1,
+    )
+
+    return integrate_distributed_results_with_pipeline(
+        distributed_outcome=distributed_outcome,
+        parsed_records=records,
+        memory_estimate=memory_estimate,
+        benchmark_results=benchmark_results,
+        gpu_diagnostics=gpu_diagnostics,
+    )

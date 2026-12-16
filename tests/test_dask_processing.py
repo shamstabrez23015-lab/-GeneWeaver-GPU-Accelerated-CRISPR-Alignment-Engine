@@ -145,7 +145,7 @@ def test_submit_multiple_tasks_to_mocked_dask_workers():
 
     def _fake_submit(fn, *args, **kwargs):
         fut = MagicMock()
-        fut._result = fn(*args, **kwargs)
+        fut._result = fn(*args)
         return fut
 
     mock_client.submit.side_effect = _fake_submit
@@ -442,3 +442,284 @@ def test_end_to_end_distributed_processing_matches_cpu_baseline():
     assert outcome["records"] == expected
     assert outcome["summary"]["total_records"] == 2
     assert outcome["summary"]["total_matches"] == sum(len(r["matches"]) for r in expected)
+
+
+# ============================================================================
+# Day 3 & Day 4 Tests: Balancing, Monitoring, Recovery, Optimization, Pipeline
+# ============================================================================
+
+
+def test_plan_balanced_chunk_distribution_avoids_overloading_single_worker():
+    """Test LPT load balancing spreads large and small chunks evenly across workers."""
+    from src.dask_processing import plan_balanced_chunk_distribution
+
+    chunks = [
+        {"task_id": 0, "record_id": "chr1", "sequence": "A" * 100},
+        {"task_id": 1, "record_id": "chr1", "sequence": "A" * 100},
+        {"task_id": 2, "record_id": "chr2", "sequence": "A" * 50},
+        {"task_id": 3, "record_id": "chr2", "sequence": "A" * 50},
+    ]
+    workers = [
+        {"worker": "tcp://w1:1", "nthreads": 1},
+        {"worker": "tcp://w2:1", "nthreads": 1},
+    ]
+
+    plan = plan_balanced_chunk_distribution(chunks, workers)
+    assert plan["worker_loads"]["tcp://w1:1"] == 150
+    assert plan["worker_loads"]["tcp://w2:1"] == 150
+    assert plan["worker_chunk_counts"]["tcp://w1:1"] == 2
+    assert plan["worker_chunk_counts"]["tcp://w2:1"] == 2
+    assert len(plan["assignments"]) == 4
+
+
+def test_batched_gather_optimization_and_worker_balancing_with_mocked_dask():
+    """Test batched gather (single RPC) and balanced worker placement on mocked Dask."""
+    mock_dask = MagicMock(__version__="2025.1.0")
+    mock_dist = MagicMock(__version__="2025.1.0")
+
+    mock_cluster = MagicMock()
+    mock_client = MagicMock()
+    mock_client.scheduler_info.return_value = {
+        "workers": {
+            "tcp://w1:8001": {"name": "w1", "nthreads": 1},
+            "tcp://w2:8002": {"name": "w2", "nthreads": 1},
+        }
+    }
+
+    submitted_workers = []
+
+    def _fake_submit(fn, *args, **kwargs):
+        submitted_workers.append(kwargs.get("workers"))
+        fut = MagicMock(status="finished")
+        fut._result = fn(*args)
+        return fut
+
+    mock_client.submit.side_effect = _fake_submit
+    mock_client.gather.side_effect = lambda futs: [f._result for f in futs]
+    mock_dist.LocalCluster.return_value = mock_cluster
+    mock_dist.Client.return_value = mock_client
+
+    records = [
+        {"record_id": "chr1", "sequence": "ATGCATGCATGCATGC"},
+    ]
+
+    with patch.dict(
+        sys.modules,
+        {"dask": mock_dask, "distributed": mock_dist, "dask.distributed": mock_dist},
+    ):
+        outcome = execute_distributed_sequence_alignment(
+            sequences_or_records=records,
+            guide_sequence="ATGC",
+            max_mismatches=0,
+            chunk_size=6,
+            balance_workload=True,
+        )
+
+    assert outcome["status"] == "Completed"
+    assert outcome["is_complete"] is True
+    assert mock_client.submit.call_count == outcome["total_tasks"]
+    # Multiple chunks were submitted across both workers rather than overloading one
+    flat_workers = [w[0] for w in submitted_workers if w]
+    assert set(flat_workers) == {"tcp://w1:8001", "tcp://w2:8002"}
+    # Batched gather optimization: 1 gather call for all chunks in healthy run
+    assert mock_client.gather.call_count == 1
+    assert outcome["worker_monitoring"]["completed_tasks"] == outcome["total_tasks"]
+    assert outcome["worker_monitoring"]["workers_available"] == 2
+
+
+def test_batched_gather_error_isolates_failed_task_and_preserves_healthy_chunks():
+    """Test that a batch gather failure falls back to isolation without losing healthy tasks."""
+    from src.dask_processing import monitor_distributed_workload
+
+    mock_dask = MagicMock(__version__="2025.1.0")
+    mock_dist = MagicMock(__version__="2025.1.0")
+    mock_cluster = MagicMock()
+    mock_client = MagicMock()
+    mock_client.scheduler_info.return_value = {
+        "workers": {"tcp://w1:8001": {"name": "w1", "nthreads": 1}}
+    }
+
+    def _fake_submit(fn, chunk_task, *args, **kwargs):
+        fut = MagicMock()
+        if chunk_task["chunk_id"] == 1:
+            fut.status = "error"
+            fut._error = RuntimeError("Worker OOM on chunk 1")
+        else:
+            fut.status = "finished"
+            fut._error = None
+            fut._result = fn(chunk_task, *args)
+        return fut
+
+    def _fake_gather(futs):
+        out = []
+        for f in futs:
+            if getattr(f, "_error", None) is not None:
+                raise f._error
+            out.append(f._result)
+        return out
+
+    mock_client.submit.side_effect = _fake_submit
+    mock_client.gather.side_effect = _fake_gather
+    mock_dist.LocalCluster.return_value = mock_cluster
+    mock_dist.Client.return_value = mock_client
+
+    chunks = partition_workload_for_dask("ATGCGGGGATGC", chunk_size=4, guide_length=4)
+
+    with patch.dict(
+        sys.modules,
+        {"dask": mock_dask, "distributed": mock_dist, "dask.distributed": mock_dist},
+    ):
+        with DaskSchedulerManager(DaskSchedulerConfig(n_workers=1, allow_cpu_fallback=False)) as sched:
+            subs = submit_distributed_alignment_tasks(sched, chunks, "ATGC", max_mismatches=0)
+            pre_monitor = monitor_distributed_workload(sched, subs)
+            assert pre_monitor["workers_available"] == 1
+            assert pre_monitor["failed_tasks"] == 1
+
+            collected = collect_distributed_alignment_results(sched, subs)
+
+    assert collected["status"] == "CompletedWithErrors"
+    assert collected["partial_failure"] is True
+    assert collected["is_complete"] is False
+    assert collected["completed_tasks"] == 2
+    assert collected["failed_tasks"] == 1
+    assert collected["incomplete_records"] == ["record_0"]
+    assert collected["record_statuses"]["record_0"]["complete"] is False
+    assert collected["record_statuses"]["record_0"]["status"] == "partial"
+    # Healthy chunk results are still preserved without inventing chunk 1 results
+    assert [(m.start, m.end) for m in collected["records"][0]["matches"]] == [(0, 4), (8, 12)]
+
+
+def test_task_retry_and_cpu_recovery():
+    """Test recovering failed tasks via bounded Dask retry and CPU re-execution."""
+    mock_dask = MagicMock(__version__="2025.1.0")
+    mock_dist = MagicMock(__version__="2025.1.0")
+    mock_cluster = MagicMock()
+    mock_client = MagicMock()
+    mock_client.scheduler_info.return_value = {
+        "workers": {"tcp://w1:8001": {"name": "w1", "nthreads": 1}}
+    }
+
+    attempts_by_chunk = {}
+
+    def _flaky_submit(fn, chunk_task, *args, **kwargs):
+        cid = chunk_task["chunk_id"]
+        attempts_by_chunk[cid] = attempts_by_chunk.get(cid, 0) + 1
+        fut = MagicMock()
+        if cid == 1 and attempts_by_chunk[cid] == 1:
+            fut.status = "error"
+            fut._error = RuntimeError("Transient network blip")
+        else:
+            fut.status = "finished"
+            fut._error = None
+            fut._result = fn(chunk_task, *args)
+        return fut
+
+    def _fake_gather(futs):
+        out = []
+        for f in futs:
+            if getattr(f, "_error", None) is not None:
+                raise f._error
+            out.append(f._result)
+        return out
+
+    mock_client.submit.side_effect = _flaky_submit
+    mock_client.gather.side_effect = _fake_gather
+    mock_dist.LocalCluster.return_value = mock_cluster
+    mock_dist.Client.return_value = mock_client
+
+    with patch.dict(
+        sys.modules,
+        {"dask": mock_dask, "distributed": mock_dist, "dask.distributed": mock_dist},
+    ):
+        # 1. Transient failure recovered via Dask retry
+        res_retry = execute_distributed_sequence_alignment(
+            sequences_or_records="ATGCATGC",
+            guide_sequence="ATGC",
+            max_mismatches=0,
+            chunk_size=4,
+            max_retries=1,
+        )
+        assert res_retry["status"] == "Completed"
+        assert res_retry["is_complete"] is True
+        assert res_retry["recovered_tasks"] == 1
+        assert [(m.start, m.end) for m in res_retry["records"][0]["matches"]] == [(0, 4), (4, 8)]
+
+        # 2. Persistent worker failure recovered via CPU fallback execution
+        mock_client.submit.side_effect = lambda fn, chunk_task, *a, **kw: MagicMock(
+            status="error", _error=RuntimeError("Persistent worker crash")
+        )
+        res_cpu_rec = execute_distributed_sequence_alignment(
+            sequences_or_records="ATGCATGC",
+            guide_sequence="ATGC",
+            max_mismatches=0,
+            chunk_size=4,
+            max_retries=0,
+            recover_with_cpu=True,
+            config=DaskSchedulerConfig(allow_cpu_fallback=True),
+        )
+        assert res_cpu_rec["status"] == "Completed"
+        assert res_cpu_rec["is_complete"] is True
+        assert res_cpu_rec["recovered_tasks"] == res_cpu_rec["total_tasks"]
+        assert [(m.start, m.end) for m in res_cpu_rec["records"][0]["matches"]] == [(0, 4), (4, 8)]
+
+
+def test_unavailable_workers_handled_during_submission():
+    """Test unavailable workers (0 workers) trigger CPU fallback or fail cleanly."""
+    mock_dask = MagicMock(__version__="2025.1.0")
+    mock_dist = MagicMock(__version__="2025.1.0")
+    mock_cluster = MagicMock()
+    mock_client = MagicMock()
+    mock_client.scheduler_info.return_value = {"workers": {}}
+    mock_dist.LocalCluster.return_value = mock_cluster
+    mock_dist.Client.return_value = mock_client
+
+    chunks = partition_workload_for_dask("ATGC", chunk_size=4, guide_length=4)
+
+    with patch.dict(
+        sys.modules,
+        {"dask": mock_dask, "distributed": mock_dist, "dask.distributed": mock_dist},
+    ):
+        # Fallback allowed -> transitions to CPU fallback cleanly
+        with DaskSchedulerManager(DaskSchedulerConfig(allow_cpu_fallback=True)) as sched_fb:
+            subs_fb = submit_distributed_alignment_tasks(sched_fb, chunks, "ATGC", max_mismatches=0)
+            assert subs_fb[0]["status"] == "cpu_fallback"
+            assert sched_fb.is_cpu_fallback is True
+            col_fb = collect_distributed_alignment_results(sched_fb, subs_fb)
+            assert col_fb["status"] == "Completed"
+
+        # Fallback disabled -> marks submission_failed without fabricating results
+        with DaskSchedulerManager(DaskSchedulerConfig(allow_cpu_fallback=False)) as sched_strict:
+            subs_strict = submit_distributed_alignment_tasks(sched_strict, chunks, "ATGC", max_mismatches=0)
+            assert subs_strict[0]["status"] == "submission_failed"
+            col_strict = collect_distributed_alignment_results(sched_strict, subs_strict)
+            assert col_strict["status"] == "Failed"
+            assert col_strict["is_complete"] is False
+            assert col_strict["records"][0]["matches"] == []
+
+
+def test_pipeline_integration_and_empty_record_preservation():
+    """Test run_distributed_pipeline_stage integrates memory audit, report, and empty records."""
+    from src.dask_processing import run_distributed_pipeline_stage
+
+    records = [
+        {"record_id": "chr1", "description": "Non-empty", "sequence": "TTATGCGG"},
+        {"record_id": "chr_empty", "description": "Empty", "sequence": ""},
+    ]
+
+    with patch.dict(sys.modules, {"dask": None, "distributed": None, "dask.distributed": None}):
+        pipeline_out = run_distributed_pipeline_stage(
+            records=records,
+            guide_sequence="ATGC",
+            max_mismatches=0,
+            chunk_size=4,
+        )
+
+    assert pipeline_out["status"] == "Completed"
+    assert pipeline_out["is_complete"] is True
+    assert [r["record_id"] for r in pipeline_out["distributed_results"]] == ["chr1", "chr_empty"]
+    assert len(pipeline_out["distributed_results"][0]["matches"]) == 1
+    assert pipeline_out["distributed_results"][1]["matches"] == []
+    assert pipeline_out["flattened_results"][0]["record_id"] == "chr1"
+    assert pipeline_out["alignment_summary"]["total_records"] == 2
+    assert pipeline_out["memory_estimate"]["genome_length"] == 8
+    assert pipeline_out["system_report"]["distributed_execution_summary"]["is_complete"] is True

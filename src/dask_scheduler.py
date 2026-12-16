@@ -273,6 +273,132 @@ class DaskSchedulerManager:
         except Exception:
             return 0 if self.config.is_remote() else self.config.n_workers
 
+    def get_worker_details(self) -> list[dict[str, Any]]:
+        """Retrieve actual metadata for all currently registered Dask workers.
+
+        Queries ``client.scheduler_info()`` without fabricating worker entries.
+        Returns an empty list when inactive, in CPU fallback, or on error.
+        """
+        if self.client is None:
+            return []
+        try:
+            info = self.client.scheduler_info()
+        except Exception as err:
+            logger.debug("Unable to query Dask worker details: %s", err)
+            return []
+
+        workers_map = info.get("workers", {}) if isinstance(info, dict) else {}
+        if not isinstance(workers_map, dict):
+            return []
+
+        details: list[dict[str, Any]] = []
+        for addr, meta in workers_map.items():
+            meta_dict = meta if isinstance(meta, dict) else {}
+            details.append({
+                "worker": str(addr),
+                "name": str(meta_dict.get("name", addr)),
+                "nthreads": meta_dict.get("nthreads"),
+                "memory_limit": meta_dict.get("memory_limit"),
+                "status": meta_dict.get("status"),
+                "metrics": dict(meta_dict.get("metrics", {}))
+                if isinstance(meta_dict.get("metrics"), dict)
+                else {},
+            })
+        return details
+
+    def get_workload_monitor_snapshot(
+        self, submitted_tasks: Optional[Iterable[dict[str, Any]]] = None
+    ) -> dict[str, Any]:
+        """Collect live worker availability and task execution progress metrics.
+
+        Inspects actual Dask ``scheduler_info()`` and future states rather than
+        using hardcoded estimates.
+        """
+        health = self.check_health()
+        workers = self.get_worker_details()
+        worker_count = len(workers) if self.is_active else 0
+
+        total_tasks = 0
+        completed_tasks = 0
+        successful_tasks = 0
+        failed_tasks = 0
+        pending_tasks = 0
+        missing_tasks = 0
+        per_worker_tasks: dict[str, int] = {w["worker"]: 0 for w in workers}
+
+        if submitted_tasks is not None:
+            for entry in submitted_tasks:
+                total_tasks += 1
+                if not isinstance(entry, dict):
+                    missing_tasks += 1
+                    continue
+
+                assigned = entry.get("assigned_worker")
+                if isinstance(assigned, str):
+                    per_worker_tasks[assigned] = per_worker_tasks.get(assigned, 0) + 1
+
+                entry_status = entry.get("status")
+                future = entry.get("future")
+
+                if entry_status in ("completed", "recovered_cpu"):
+                    completed_tasks += 1
+                    successful_tasks += 1
+                    continue
+                if entry_status in ("submission_failed", "failed"):
+                    failed_tasks += 1
+                    continue
+                if future is None:
+                    missing_tasks += 1
+                    continue
+
+                if isinstance(future, LocalFuture):
+                    completed_tasks += 1
+                    if future._error is not None:
+                        failed_tasks += 1
+                    else:
+                        successful_tasks += 1
+                    continue
+
+                fut_status = getattr(future, "status", None)
+                if isinstance(fut_status, str):
+                    lowered = fut_status.lower()
+                    if lowered == "finished":
+                        completed_tasks += 1
+                        successful_tasks += 1
+                        continue
+                    if lowered in ("error", "erred", "cancelled", "lost"):
+                        failed_tasks += 1
+                        continue
+                    if lowered in ("pending", "processing", "waiting"):
+                        pending_tasks += 1
+                        continue
+
+                done_fn = getattr(future, "done", None)
+                done_val = done_fn() if callable(done_fn) else None
+                if isinstance(done_val, bool):
+                    if done_val:
+                        completed_tasks += 1
+                        successful_tasks += 1
+                    else:
+                        pending_tasks += 1
+                else:
+                    pending_tasks += 1
+
+        return {
+            "scheduler_mode": self.mode,
+            "healthy": health["healthy"],
+            "workers_available": worker_count,
+            "workers": workers,
+            "total_tasks": total_tasks,
+            "completed_tasks": completed_tasks,
+            "successful_tasks": successful_tasks,
+            "failed_tasks": failed_tasks,
+            "pending_tasks": pending_tasks,
+            "missing_tasks": missing_tasks,
+            "per_worker_assigned_tasks": per_worker_tasks,
+            "reason": health["reason"],
+        }
+
     def _get_scheduler_address(self) -> Optional[str]:
         """Return the active scheduler address if connected."""
         if self.client is not None:

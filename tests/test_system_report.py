@@ -252,3 +252,53 @@ def test_original_input_not_modified(sample_benchmark_results, sample_memory_est
     assert sample_benchmark_results == bench_copy
     assert sample_memory_estimate == mem_copy
     assert sample_gpu_diagnostics == gpu_copy
+
+
+def test_distributed_results_failure_flagged_in_system_report(
+    sample_benchmark_results, sample_memory_estimate, sample_gpu_diagnostics
+):
+    """Test that partial failures in distributed_results prevent ready status."""
+    dist_ok = {
+        "status": "Completed",
+        "execution_mode": "local_dask",
+        "total_tasks": 4,
+        "completed_tasks": 4,
+        "recovered_tasks": 0,
+        "failed_tasks": 0,
+        "missing_tasks": 0,
+        "partial_failure": False,
+        "is_complete": True,
+    }
+    rep_ok = generate_system_report(
+        benchmark_results=sample_benchmark_results,
+        memory_estimate=sample_memory_estimate,
+        gpu_diagnostics=sample_gpu_diagnostics,
+        distributed_results=dist_ok,
+    )
+    assert rep_ok["distributed_execution_summary"]["is_complete"] is True
+    assert rep_ok["overall_system_status"]["ready"] is True
+
+    dist_failed = {
+        "status": "CompletedWithErrors",
+        "execution_mode": "local_dask",
+        "total_tasks": 4,
+        "completed_tasks": 3,
+        "recovered_tasks": 0,
+        "failed_tasks": 1,
+        "missing_tasks": 0,
+        "partial_failure": True,
+        "is_complete": False,
+        "incomplete_records": ["chr1"],
+    }
+    rep_fail = generate_system_report(
+        benchmark_results=sample_benchmark_results,
+        memory_estimate=sample_memory_estimate,
+        gpu_diagnostics=sample_gpu_diagnostics,
+        distributed_results=dist_failed,
+    )
+    assert rep_fail["distributed_execution_summary"]["failed_tasks"] == 1
+    assert rep_fail["overall_system_status"]["ready"] is False
+    assert rep_fail["overall_system_status"]["status"] == "distributed_failures_detected"
+
+    with pytest.raises(ValueError):
+        generate_system_report(distributed_results={"failed_tasks": -1})

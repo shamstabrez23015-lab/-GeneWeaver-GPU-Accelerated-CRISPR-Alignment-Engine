@@ -205,3 +205,61 @@ def test_invalid_manager_config_and_unstarted_submit():
 
     with pytest.raises(ValueError):
         mgr.submit("not_callable")
+
+
+def test_scheduler_health_worker_details_and_monitor_snapshot():
+    """Test live worker details, health checks, recovery, and workload monitoring."""
+    mock_dask = MagicMock(__version__="2025.1.0")
+    mock_dist = MagicMock(__version__="2025.1.0")
+
+    mock_cluster = MagicMock()
+    mock_client = MagicMock()
+    mock_client.scheduler_info.return_value = {
+        "workers": {
+            "tcp://127.0.0.1:4001": {"name": "w1", "nthreads": 2, "memory_limit": 1024, "status": "running"},
+            "tcp://127.0.0.1:4002": {"name": "w2", "nthreads": 1, "memory_limit": 1024, "status": "running"},
+        }
+    }
+    mock_dist.LocalCluster.return_value = mock_cluster
+    mock_dist.Client.return_value = mock_client
+
+    with patch.dict(
+        sys.modules,
+        {"dask": mock_dask, "distributed": mock_dist, "dask.distributed": mock_dist},
+    ):
+        mgr = initialize_dask_scheduler(DaskSchedulerConfig(n_workers=2, allow_cpu_fallback=True))
+        health = mgr.check_health()
+        assert health["healthy"] is True
+        assert health["worker_count"] == 2
+
+        workers = mgr.get_worker_details()
+        assert len(workers) == 2
+        assert workers[0]["nthreads"] == 2
+
+        done_fut = MagicMock(status="finished")
+        pending_fut = MagicMock(status="pending")
+        err_fut = MagicMock(status="error")
+
+        snapshot = mgr.get_workload_monitor_snapshot([
+            {"task_id": 0, "assigned_worker": "tcp://127.0.0.1:4001", "future": done_fut},
+            {"task_id": 1, "assigned_worker": "tcp://127.0.0.1:4002", "future": pending_fut},
+            {"task_id": 2, "assigned_worker": "tcp://127.0.0.1:4001", "future": err_fut},
+        ])
+        assert snapshot["workers_available"] == 2
+        assert snapshot["total_tasks"] == 3
+        assert snapshot["completed_tasks"] == 1
+        assert snapshot["successful_tasks"] == 1
+        assert snapshot["pending_tasks"] == 1
+        assert snapshot["failed_tasks"] == 1
+        assert snapshot["per_worker_assigned_tasks"]["tcp://127.0.0.1:4001"] == 2
+
+        # Simulate all workers disconnecting
+        mock_client.scheduler_info.return_value = {"workers": {}}
+        unhealthy = mgr.check_health()
+        assert unhealthy["healthy"] is False
+        assert "No Dask workers" in unhealthy["reason"]
+
+        fb_status = mgr.recover_to_cpu_fallback(unhealthy["reason"])
+        assert fb_status["fallback_active"] is True
+        assert mgr.is_cpu_fallback is True
+        shutdown_dask_scheduler(mgr)
