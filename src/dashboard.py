@@ -1,15 +1,16 @@
 """
 GeneWeaver: GPU-Accelerated CRISPR Alignment Engine
-Terminal Dashboard (Week 3 Days 1-3)
+Terminal Dashboard (Week 3 Days 1-4)
 
 A clean, modular terminal interface built with Textual with a structured
 layout including a Header, Sidebar (system, GPU status, GPU memory, and
 distributed processing status), Main Content area (processing info, progress bar,
 alignment results with mismatch visualization, biological scoring & off-target
-ranking results, benchmark results), and Footer. Provides dynamic update
-capabilities for scan status, progress, alignment results DataTable, ranked
-off-target scoring results, distributed processing status and error reporting,
-benchmark results, and GPU diagnostics.
+ranking/filtering/sorting/summary results, benchmark results), and Footer. Provides
+dynamic update capabilities for scan status, progress, alignment results
+DataTable, ranked off-target scoring results, interactive filtering/sorting and
+summary statistics, distributed processing status and error reporting, benchmark
+results, and GPU diagnostics.
 """
 
 from __future__ import annotations
@@ -19,9 +20,9 @@ import math
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container
+from textual.containers import Container, Horizontal
 from textual.content import Content
-from textual.widgets import DataTable, Footer, Header, Label, ProgressBar
+from textual.widgets import Button, DataTable, Footer, Header, Label, ProgressBar, Select
 
 # Required fields for update_alignment_results
 _REQUIRED_RESULT_FIELDS = frozenset(
@@ -690,6 +691,356 @@ def _normalize_scoring_item(item: dict) -> dict:
     return normalized
 
 
+# Supported candidate display sort modes (consistent with scoring module semantics:
+# higher primary score / fewer mismatches = higher off-target risk).
+CANDIDATE_SORT_OPTIONS: dict[str, str] = {
+    "highest_risk": "Highest risk first",
+    "lowest_risk": "Lowest risk first",
+    "mismatches_asc": "Fewest mismatches first",
+    "mismatches_desc": "Most mismatches first",
+}
+
+_RISK_CLASSIFICATION_KEYS: tuple[str, ...] = (
+    "severity_classification",
+    "risk_level",
+    "risk_classification",
+    "classification",
+    "risk_category",
+    "risk",
+)
+
+
+def _extract_risk_classification(item: dict) -> str | None:
+    """Return the actual risk classification string from a candidate dict, or None if missing."""
+    for key in _RISK_CLASSIFICATION_KEYS:
+        val = item.get(key)
+        if val is not None and not isinstance(val, (bool, dict, list, tuple, set)):
+            text = str(val).strip()
+            if text:
+                return text
+    return None
+
+
+def get_available_risk_classifications(results: list[dict]) -> list[str]:
+    """Return unique actual risk classifications present in ``results``.
+
+    When scored candidates exist for a classification, orders categories from
+    highest max primary score to lowest, preserving first-seen order on ties.
+    Never invents or hardcodes risk labels when none are present.
+    """
+    best_scores: dict[str, float] = {}
+    first_seen: dict[str, int] = {}
+    for idx, item in enumerate(results):
+        label = _extract_risk_classification(item)
+        if label is None:
+            continue
+        if label not in first_seen:
+            first_seen[label] = idx
+        score, _ = _extract_primary_score(item)
+        if score is not None:
+            prev = best_scores.get(label)
+            if prev is None or score > prev:
+                best_scores[label] = score
+
+    return sorted(
+        first_seen.keys(),
+        key=lambda lbl: (
+            0 if lbl in best_scores else 1,
+            -(best_scores.get(lbl, 0.0)),
+            first_seen[lbl],
+        ),
+    )
+
+
+def get_available_mismatch_counts(results: list[dict]) -> list[int]:
+    """Return sorted unique non-negative mismatch counts present in ``results``."""
+    return sorted(
+        {
+            mm
+            for item in results
+            if (mm := _extract_mismatch_count(item)) is not None
+        }
+    )
+
+
+def filter_scoring_results(
+    results: list[dict],
+    *,
+    risk_classification: str | None = None,
+    mismatch_count: int | str | None = None,
+    min_mismatches: int | None = None,
+    max_mismatches: int | None = None,
+) -> list[dict]:
+    """Filter candidate scoring dicts using actual classification and mismatch values.
+
+    Args:
+        results: Candidate scoring dicts.
+        risk_classification: Actual risk label to match (case-insensitive),
+            ``"__unclassified__"`` to select candidates missing classification,
+            or ``None`` / ``"all"`` for no risk filter.
+        mismatch_count: Exact non-negative integer mismatch count, ``"__missing__"``
+            for candidates lacking a mismatch count, or ``None`` / ``"all"`` for all.
+        min_mismatches: Optional inclusive lower bound on mismatch count.
+        max_mismatches: Optional inclusive upper bound on mismatch count.
+
+    Raises:
+        ValueError: If mismatch filter bounds are negative or invalid types.
+    """
+    risk_norm: str | None = None
+    if risk_classification is not None:
+        if not isinstance(risk_classification, str):
+            raise ValueError(
+                f"'risk_classification' must be a string or None, got {type(risk_classification).__name__!r}"
+            )
+        stripped = risk_classification.strip()
+        if stripped and stripped.casefold() != "all":
+            risk_norm = stripped
+
+    mm_exact: int | str | None = None
+    if mismatch_count is not None:
+        if isinstance(mismatch_count, str):
+            mm_stripped = mismatch_count.strip()
+            if mm_stripped.casefold() == "all" or not mm_stripped:
+                mm_exact = None
+            elif mm_stripped == "__missing__":
+                mm_exact = "__missing__"
+            else:
+                raise ValueError(
+                    f"'mismatch_count' must be a non-negative integer, '__missing__', 'all', or None, got {mismatch_count!r}"
+                )
+        elif isinstance(mismatch_count, bool) or not isinstance(mismatch_count, int) or mismatch_count < 0:
+            raise ValueError(
+                f"'mismatch_count' must be a non-negative integer or None, got {mismatch_count!r}"
+            )
+        else:
+            mm_exact = mismatch_count
+
+    for bound_name, bound_val in (("min_mismatches", min_mismatches), ("max_mismatches", max_mismatches)):
+        if bound_val is not None and (
+            isinstance(bound_val, bool) or not isinstance(bound_val, int) or bound_val < 0
+        ):
+            raise ValueError(f"'{bound_name}' must be a non-negative integer or None, got {bound_val!r}")
+
+    if min_mismatches is not None and max_mismatches is not None and min_mismatches > max_mismatches:
+        raise ValueError(
+            f"'min_mismatches' ({min_mismatches}) cannot be greater than 'max_mismatches' ({max_mismatches})."
+        )
+
+    filtered: list[dict] = []
+    for item in results:
+        if risk_norm is not None:
+            actual_risk = _extract_risk_classification(item)
+            if risk_norm == "__unclassified__":
+                if actual_risk is not None:
+                    continue
+            elif actual_risk is None or actual_risk.casefold() != risk_norm.casefold():
+                continue
+
+        actual_mm = _extract_mismatch_count(item)
+        if mm_exact is not None:
+            if mm_exact == "__missing__":
+                if actual_mm is not None:
+                    continue
+            elif actual_mm != mm_exact:
+                continue
+
+        if min_mismatches is not None:
+            if actual_mm is None or actual_mm < min_mismatches:
+                continue
+        if max_mismatches is not None:
+            if actual_mm is None or actual_mm > max_mismatches:
+                continue
+
+        filtered.append(dict(item))
+    return filtered
+
+
+def sort_scoring_results(
+    results: list[dict],
+    sort_by: str = "highest_risk",
+) -> list[dict]:
+    """Return a sorted copy of scoring results according to ``sort_by``.
+
+    Sorting uses actual calculated scores and mismatch counts, keeping semantics
+    consistent with the scoring module (higher primary score and fewer
+    mismatches indicate higher off-target risk; missing scores/mismatches are
+    placed last rather than treated as zero).
+
+    Supported ``sort_by`` values:
+        - ``"highest_risk"``: highest risk/score first (default ranking order)
+        - ``"lowest_risk"``: lowest risk/score first (unscored placed last)
+        - ``"mismatches_asc"``: fewest mismatches first (missing placed last)
+        - ``"mismatches_desc"``: most mismatches first (missing placed last)
+    """
+    if not isinstance(sort_by, str) or sort_by not in CANDIDATE_SORT_OPTIONS:
+        raise ValueError(
+            f"Unsupported sort option: {sort_by!r}. "
+            f"Supported options: {', '.join(CANDIDATE_SORT_OPTIONS.keys())}"
+        )
+
+    indexed: list[tuple[int, dict]] = [(idx, dict(item)) for idx, item in enumerate(results)]
+
+    if sort_by == "highest_risk":
+        def _key_highest(entry: tuple[int, dict]) -> tuple[int, int, int, float, float, int]:
+            idx, item = entry
+            explicit_rank = item.get("rank")
+            has_explicit = (
+                isinstance(explicit_rank, int)
+                and not isinstance(explicit_rank, bool)
+                and explicit_rank > 0
+            )
+            score, _ = _extract_primary_score(item)
+            mm = _extract_mismatch_count(item)
+            return (
+                0 if has_explicit else 1,
+                explicit_rank if has_explicit else 0,
+                0 if score is not None else 1,
+                -(score if score is not None else 0.0),
+                float(mm) if mm is not None else float("inf"),
+                idx,
+            )
+
+        indexed.sort(key=_key_highest)
+        return [item for _, item in indexed]
+
+    if sort_by == "lowest_risk":
+        def _key_lowest(entry: tuple[int, dict]) -> tuple[int, float, float, int, int]:
+            idx, item = entry
+            score, _ = _extract_primary_score(item)
+            explicit_rank = item.get("rank")
+            has_explicit = (
+                isinstance(explicit_rank, int)
+                and not isinstance(explicit_rank, bool)
+                and explicit_rank > 0
+            )
+            mm = _extract_mismatch_count(item)
+            # Known mismatches descending (more mismatches = lower risk); missing mismatches last
+            mm_desc = float(-mm) if mm is not None else float("inf")
+            rank_desc = -explicit_rank if has_explicit else 0
+
+            if score is not None:
+                return (0, score, mm_desc, rank_desc, idx)
+            if has_explicit:
+                return (1, float(-explicit_rank), mm_desc, 0, idx)
+            return (2, 0.0, mm_desc, 0, idx)
+
+        indexed.sort(key=_key_lowest)
+        return [item for _, item in indexed]
+
+    if sort_by == "mismatches_asc":
+        def _key_mm_asc(entry: tuple[int, dict]) -> tuple[int, float, int, float, int]:
+            idx, item = entry
+            mm = _extract_mismatch_count(item)
+            score, _ = _extract_primary_score(item)
+            return (
+                0 if mm is not None else 1,
+                float(mm) if mm is not None else 0.0,
+                0 if score is not None else 1,
+                -(score if score is not None else 0.0),
+                idx,
+            )
+
+        indexed.sort(key=_key_mm_asc)
+        return [item for _, item in indexed]
+
+    # sort_by == "mismatches_desc"
+    def _key_mm_desc(entry: tuple[int, dict]) -> tuple[int, float, int, float, int]:
+        idx, item = entry
+        mm = _extract_mismatch_count(item)
+        score, _ = _extract_primary_score(item)
+        return (
+            0 if mm is not None else 1,
+            float(-mm) if mm is not None else 0.0,
+            0 if score is not None else 1,
+            score if score is not None else 0.0,
+            idx,
+        )
+
+    indexed.sort(key=_key_mm_desc)
+    return [item for _, item in indexed]
+
+
+def compute_candidate_summary(results: list[dict]) -> dict:
+    """Compute candidate counts, risk category breakdown, mismatch stats, and score stats.
+
+    All values are calculated strictly from actual ``results`` without inventing
+    categories or filling missing metrics with fake defaults.
+    """
+    total = len(results)
+    scored_values: list[float] = []
+    mismatch_values: list[int] = []
+    by_mm_count: dict[int, int] = {}
+    raw_risk_counts: dict[str, int] = {}
+    unclassified = 0
+
+    for item in results:
+        score, _ = _extract_primary_score(item)
+        if score is not None:
+            scored_values.append(score)
+
+        mm = _extract_mismatch_count(item)
+        if mm is not None:
+            mismatch_values.append(mm)
+            by_mm_count[mm] = by_mm_count.get(mm, 0) + 1
+
+        risk_label = _extract_risk_classification(item)
+        if risk_label is not None:
+            raw_risk_counts[risk_label] = raw_risk_counts.get(risk_label, 0) + 1
+        else:
+            unclassified += 1
+
+    ordered_risks = get_available_risk_classifications(results)
+    risk_counts = {lbl: raw_risk_counts[lbl] for lbl in ordered_risks}
+    sorted_by_mm = {mm: by_mm_count[mm] for mm in sorted(by_mm_count.keys())}
+
+    known_mm = len(mismatch_values)
+    missing_mm = total - known_mm
+    if known_mm > 0:
+        mm_total = sum(mismatch_values)
+        mm_min = min(mismatch_values)
+        mm_max = max(mismatch_values)
+        mm_avg = mm_total / known_mm
+        exact_matches = by_mm_count.get(0, 0)
+    else:
+        mm_total = None
+        mm_min = None
+        mm_max = None
+        mm_avg = None
+        exact_matches = None
+
+    if scored_values:
+        score_min = min(scored_values)
+        score_max = max(scored_values)
+        score_avg = sum(scored_values) / len(scored_values)
+    else:
+        score_min = None
+        score_max = None
+        score_avg = None
+
+    return {
+        "total_candidates": total,
+        "scored_candidates": len(scored_values),
+        "unscored_candidates": total - len(scored_values),
+        "risk_counts": risk_counts,
+        "unclassified_candidates": unclassified,
+        "mismatch_stats": {
+            "known_count": known_mm,
+            "missing_count": missing_mm,
+            "total": mm_total,
+            "min": mm_min,
+            "max": mm_max,
+            "average": mm_avg,
+            "exact_match_count": exact_matches,
+            "by_count": sorted_by_mm,
+        },
+        "score_stats": {
+            "min": score_min,
+            "max": score_max,
+            "average": score_avg,
+        },
+    }
+
+
 def rank_scoring_results(results: list[dict]) -> list[dict]:
     """Return a ranked copy of scoring results using actual scores from the scoring module.
 
@@ -1312,7 +1663,7 @@ class ResultsPanel(Container):
 
 
 class ScoringResultsPanel(Container):
-    """Main content panel displaying biological off-target scoring and ranking results."""
+    """Main content panel displaying biological off-target scoring, filtering, sorting, and summary results."""
 
     _COLUMNS: list[tuple[str, int]] = [
         ("Target Sequence", 24),
@@ -1330,7 +1681,19 @@ class ScoringResultsPanel(Container):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.border_title = "Biological Scoring Results"
+        self._all_records: list[dict] = []
         self._records: list[dict] = []
+        self._last_status: str | None = None
+        self._last_error_message: str | None = None
+        self._filter_risk: str | None = None
+        self._filter_mismatch: int | str | None = None
+        self._filter_min_mismatches: int | None = None
+        self._filter_max_mismatches: int | None = None
+        self._sort_by: str = "highest_risk"
+        self._select_events_ready: bool = False
+        self._summary_stats: dict = compute_candidate_summary([])
+        self._filtered_summary_stats: dict = compute_candidate_summary([])
+
         self.scoring_status_widget = Label(
             "[b]Scoring Status:[/b] No scoring results available",
             id="scoring-status",
@@ -1346,6 +1709,45 @@ class ScoringResultsPanel(Container):
             "[b]Scored Sites:[/b] 0 | [b]Mismatches:[/b] -- | [b]Max Severity:[/b] Not available",
             id="scoring-summary",
             classes="stat-line",
+        )
+        self.summary_totals_widget = Label(
+            "[b]Total Candidates:[/b] 0 | [b]Scored:[/b] 0 | [b]Score Range:[/b] Not available",
+            id="scoring-summary-totals",
+        )
+        self.summary_risks_widget = Label(
+            "[b]Risk Categories:[/b] None (no candidates loaded)",
+            id="scoring-summary-risks",
+        )
+        self.summary_mismatches_widget = Label(
+            "[b]Mismatch Stats:[/b] Not available",
+            id="scoring-summary-mismatches",
+        )
+        self.controls_status_widget = Label(
+            "[b]Active View:[/b] Risk = All | Mismatches = All | Sort = Highest risk first",
+            id="scoring-controls-status",
+        )
+        self.risk_filter_select: Select[str] = Select(
+            [("Risk: All", "all")],
+            value="all",
+            allow_blank=False,
+            id="scoring-filter-risk",
+        )
+        self.mismatch_filter_select: Select[str] = Select(
+            [("Mismatches: All", "all")],
+            value="all",
+            allow_blank=False,
+            id="scoring-filter-mismatch",
+        )
+        self.sort_select: Select[str] = Select(
+            [(f"Sort: {label}", key) for key, label in CANDIDATE_SORT_OPTIONS.items()],
+            value="highest_risk",
+            allow_blank=False,
+            id="scoring-sort-select",
+        )
+        self.reset_filters_button = Button(
+            "Reset Filters",
+            id="scoring-reset-filters",
+            variant="default",
         )
         self.scoring_ranking_header_widget = Label(
             "[b]Ranked Off-Target Candidates:[/b] None available",
@@ -1395,6 +1797,26 @@ class ScoringResultsPanel(Container):
         yield self.scoring_error_widget
         yield self.scoring_summary_widget
         yield Container(
+            self.summary_totals_widget,
+            self.summary_risks_widget,
+            self.summary_mismatches_widget,
+            id="scoring-summary-stats-box",
+        )
+        yield Container(
+            self.controls_status_widget,
+            Horizontal(
+                self.risk_filter_select,
+                self.mismatch_filter_select,
+                id="scoring-filter-row",
+            ),
+            Horizontal(
+                self.sort_select,
+                self.reset_filters_button,
+                id="scoring-sort-row",
+            ),
+            id="scoring-controls-box",
+        )
+        yield Container(
             self.scoring_ranking_header_widget,
             self.scoring_ranking_list_widget,
             id="scoring-ranking-box",
@@ -1411,11 +1833,50 @@ class ScoringResultsPanel(Container):
             id="scoring-detail-box",
         )
 
+    def _enable_select_events(self) -> None:
+        """Enable interactive Select.Changed handling after initial mount settles."""
+        self._select_events_ready = True
+
     def on_mount(self) -> None:
-        """Add columns to the scoring DataTable once the app context is live."""
+        """Add columns to the scoring DataTable and sync controls once mounted."""
         self.ensure_columns()
+        self._sync_controls_to_ui()
         if self._records:
             self._populate_scoring_table()
+        self.call_later(self._enable_select_events)
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        """Handle interactive filter and sort selection changes."""
+        if not self._select_events_ready:
+            return
+        if event.value != event.select.value:
+            return
+        select_id = event.select.id
+        if select_id == "scoring-filter-risk":
+            val = event.value
+            self._filter_risk = None if val in (None, Select.NULL, "all") else str(val)
+            self._refresh_view()
+        elif select_id == "scoring-filter-mismatch":
+            val = event.value
+            if val in (None, Select.NULL, "all"):
+                self._filter_mismatch = None
+            elif val == "__missing__":
+                self._filter_mismatch = "__missing__"
+            elif isinstance(val, str) and val.startswith("exact:"):
+                self._filter_mismatch = int(val.split(":", 1)[1])
+            self._filter_min_mismatches = None
+            self._filter_max_mismatches = None
+            self._refresh_view()
+        elif select_id == "scoring-sort-select":
+            val = event.value
+            if isinstance(val, str) and val in CANDIDATE_SORT_OPTIONS:
+                self._sort_by = val
+                self._refresh_view()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Handle Reset Filters button click."""
+        if event.button.id == "scoring-reset-filters":
+            self.reset_filters()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Update scoring detail breakdown as the user navigates rows."""
@@ -1467,15 +1928,27 @@ class ScoringResultsPanel(Container):
         scored_count = sum(1 for item in records if _extract_primary_score(item)[0] is not None)
         max_shown = 8
         shown = min(len(records), max_shown)
+        sort_note = (
+            "highest score first"
+            if self._sort_by == "highest_risk"
+            else CANDIDATE_SORT_OPTIONS[self._sort_by].lower()
+        )
         if scored_count == len(records):
-            header_note = f"Top {shown} of {len(records)} (highest score first)"
+            prefix = "Top" if self._sort_by == "highest_risk" else "Showing"
+            header_note = f"{prefix} {shown} of {len(records)} ({sort_note})"
         elif scored_count > 0:
+            prefix = "Top" if self._sort_by == "highest_risk" else "Showing"
             header_note = (
-                f"Top {shown} of {len(records)} ({scored_count} scored, "
-                f"{len(records) - scored_count} unranked)"
+                f"{prefix} {shown} of {len(records)} ({scored_count} scored, "
+                f"{len(records) - scored_count} unranked; {sort_note})"
             )
         else:
-            header_note = f"{len(records)} candidate(s) (scores unavailable — ordered by mismatch count)"
+            fallback_note = (
+                "ordered by mismatch count"
+                if self._sort_by == "highest_risk"
+                else sort_note
+            )
+            header_note = f"{len(records)} candidate(s) (scores unavailable — {fallback_note})"
         self.scoring_ranking_header_widget.update(
             f"[b]Ranked Off-Target Candidates:[/b] {header_note}"
         )
@@ -1520,10 +1993,14 @@ class ScoringResultsPanel(Container):
                 else ""
             )
             pam_str = _format_pam_display(item, include_score=False)
+            risk_cls = _extract_risk_classification(item)
+            risk_suffix = f" | Risk: {risk_cls}" if risk_cls is not None else ""
 
             parts.append((f"{rank_label} ", "bold cyan" if rank_val is not None else "bold yellow"))
             parts.append(f"{site_label} ({seq_preview}) | ")
-            parts.append(f"Score: {score_str} | Mismatches: {mm_str}{pos_str} | PAM: {pam_str}")
+            parts.append(
+                f"Score: {score_str}{risk_suffix} | Mismatches: {mm_str}{pos_str} | PAM: {pam_str}"
+            )
 
         if len(records) > max_shown:
             parts.append(
@@ -1652,12 +2129,24 @@ class ScoringResultsPanel(Container):
             val = item.get(key)
             if _is_valid_number(val):
                 score_parts.append(f"{label}: {float(val):.4f}")
+        shown_risk_labels: set[str] = set()
         for key, label in (
             ("severity_classification", "Classification"),
             ("risk_level", "Risk"),
+            ("risk_classification", "Classification"),
+            ("classification", "Classification"),
+            ("risk_category", "Risk Category"),
+            ("risk", "Risk"),
         ):
             val = item.get(key)
-            if val is not None and str(val).strip():
+            if (
+                val is not None
+                and not isinstance(val, (bool, dict, list, tuple, set))
+                and str(val).strip()
+            ):
+                if label in shown_risk_labels:
+                    continue
+                shown_risk_labels.add(label)
                 score_parts.append(f"{label}: {str(val).strip()}")
 
         self.scoring_detail_scores_widget.update(
@@ -1719,20 +2208,196 @@ class ScoringResultsPanel(Container):
                 score_display,
             )
 
-    def update_scoring(
-        self,
-        results: list[dict],
-        *,
-        status: str | None = None,
-        error_message: str | None = None,
-    ) -> None:
-        """Populate ranked scoring summary, DataTable, and detail box, or error/empty state."""
-        self._records = rank_scoring_results(results)
+    def _has_active_filters(self) -> bool:
+        """Return True when any candidate filter is currently active."""
+        return (
+            self._filter_risk is not None
+            or self._filter_mismatch is not None
+            or self._filter_min_mismatches is not None
+            or self._filter_max_mismatches is not None
+        )
 
-        normalized_status = status.strip().lower() if isinstance(status, str) and status.strip() else None
-        err_text = error_message.strip() if isinstance(error_message, str) and error_message.strip() else None
+    def _describe_active_filters(self) -> tuple[str, str]:
+        """Return human-readable (risk_desc, mismatch_desc) for active filters."""
+        if self._filter_risk is None:
+            risk_desc = "All"
+        elif self._filter_risk == "__unclassified__":
+            risk_desc = "Unclassified"
+        else:
+            risk_desc = self._filter_risk
 
-        if not self._records:
+        if self._filter_mismatch == "__missing__":
+            mm_desc = "Missing"
+        elif self._filter_mismatch is not None:
+            mm_desc = str(self._filter_mismatch)
+        elif self._filter_min_mismatches is not None and self._filter_max_mismatches is not None:
+            mm_desc = f"{self._filter_min_mismatches}..{self._filter_max_mismatches}"
+        elif self._filter_min_mismatches is not None:
+            mm_desc = f">= {self._filter_min_mismatches}"
+        elif self._filter_max_mismatches is not None:
+            mm_desc = f"<= {self._filter_max_mismatches}"
+        else:
+            mm_desc = "All"
+
+        return risk_desc, mm_desc
+
+    def _sync_controls_to_ui(self) -> None:
+        """Synchronize Select dropdown options and values with current records/filters safely."""
+        risk_options: list[tuple[str, str]] = [("Risk: All", "all")]
+        summary = compute_candidate_summary(self._all_records)
+        for risk_label, count in summary["risk_counts"].items():
+            risk_options.append((f"Risk: {risk_label} ({count})", risk_label))
+        if summary["risk_counts"] and summary["unclassified_candidates"] > 0:
+            risk_options.append(
+                (f"Risk: Unclassified ({summary['unclassified_candidates']})", "__unclassified__")
+            )
+
+        target_risk_val = "all"
+        if self._filter_risk == "__unclassified__" and any(v == "__unclassified__" for _, v in risk_options):
+            target_risk_val = "__unclassified__"
+        elif self._filter_risk is not None:
+            for _, opt_val in risk_options:
+                if opt_val not in ("all", "__unclassified__") and opt_val.casefold() == self._filter_risk.casefold():
+                    target_risk_val = opt_val
+                    break
+
+        mm_options: list[tuple[str, str]] = [("Mismatches: All", "all")]
+        for mm, count in summary["mismatch_stats"]["by_count"].items():
+            unit = "mismatch" if mm == 1 else "mismatches"
+            mm_options.append((f"{mm} {unit} ({count})", f"exact:{mm}"))
+        if summary["mismatch_stats"]["known_count"] > 0 and summary["mismatch_stats"]["missing_count"] > 0:
+            mm_options.append(
+                (f"Mismatches: Missing ({summary['mismatch_stats']['missing_count']})", "__missing__")
+            )
+
+        target_mm_val = "all"
+        if self._filter_mismatch == "__missing__" and any(v == "__missing__" for _, v in mm_options):
+            target_mm_val = "__missing__"
+        elif isinstance(self._filter_mismatch, int):
+            candidate_val = f"exact:{self._filter_mismatch}"
+            if any(v == candidate_val for _, v in mm_options):
+                target_mm_val = candidate_val
+
+        if self.risk_filter_select.is_mounted:
+            with self.risk_filter_select.prevent(Select.Changed):
+                self.risk_filter_select.set_options(risk_options)
+                self.risk_filter_select.value = target_risk_val
+
+        if self.mismatch_filter_select.is_mounted:
+            with self.mismatch_filter_select.prevent(Select.Changed):
+                self.mismatch_filter_select.set_options(mm_options)
+                self.mismatch_filter_select.value = target_mm_val
+
+        if self.sort_select.is_mounted:
+            with self.sort_select.prevent(Select.Changed):
+                self.sort_select.value = self._sort_by
+
+    def _update_summary_stats_display(self, overall: dict, filtered: dict) -> None:
+        """Render readable candidate, risk category, and mismatch summary statistics."""
+        risk_desc, mm_desc = self._describe_active_filters()
+        sort_label = CANDIDATE_SORT_OPTIONS[self._sort_by]
+        self.controls_status_widget.update(
+            _bold_label(
+                "Active View: ",
+                f"Risk = {risk_desc} | Mismatches = {mm_desc} | Sort = {sort_label}",
+            )
+        )
+
+        total_all = overall["total_candidates"]
+        total_shown = filtered["total_candidates"]
+        if total_all == 0:
+            self.summary_totals_widget.update(
+                "[b]Total Candidates:[/b] 0 | [b]Scored:[/b] 0 | [b]Score Range:[/b] Not available"
+            )
+            self.summary_risks_widget.update(
+                "[b]Risk Categories:[/b] None (no candidates loaded)"
+            )
+            self.summary_mismatches_widget.update(
+                "[b]Mismatch Stats:[/b] Not available"
+            )
+            return
+
+        score_stats = overall["score_stats"]
+        if score_stats["min"] is not None:
+            score_range = (
+                f"{score_stats['min']:.4f}–{score_stats['max']:.4f} "
+                f"(Avg: {score_stats['average']:.4f})"
+            )
+        else:
+            score_range = "Not available"
+
+        showing_part = (
+            f" | Showing: {total_shown} of {total_all}"
+            if self._has_active_filters()
+            else ""
+        )
+        unscored_part = (
+            f" ({overall['unscored_candidates']} unscored)"
+            if overall["unscored_candidates"] > 0
+            else ""
+        )
+        self.summary_totals_widget.update(
+            _bold_label(
+                "Total Candidates: ",
+                f"{total_all}{showing_part} | Scored: {overall['scored_candidates']}{unscored_part} | "
+                f"Score Range: {score_range}",
+            )
+        )
+
+        risk_counts = overall["risk_counts"]
+        if risk_counts:
+            risk_parts = [f"{label}: {cnt}" for label, cnt in risk_counts.items()]
+            if overall["unclassified_candidates"] > 0:
+                risk_parts.append(f"Unclassified: {overall['unclassified_candidates']}")
+            risk_text = " | ".join(risk_parts)
+        else:
+            risk_text = "Not reported by scoring results"
+        self.summary_risks_widget.update(_bold_label("Risk Categories: ", risk_text))
+
+        mm_stats = overall["mismatch_stats"]
+        if mm_stats["known_count"] > 0:
+            dist = ", ".join(f"{mm} mm ({cnt})" for mm, cnt in mm_stats["by_count"].items())
+            mm_text = (
+                f"Total: {mm_stats['total']} | Min: {mm_stats['min']} | "
+                f"Max: {mm_stats['max']} | Avg: {mm_stats['average']:.2f} | "
+                f"Exact (0 mm): {mm_stats['exact_match_count']} | By count: {dist}"
+            )
+            if mm_stats["missing_count"] > 0:
+                mm_text += f" | Missing: {mm_stats['missing_count']}"
+        else:
+            mm_text = "Not available"
+        self.summary_mismatches_widget.update(_bold_label("Mismatch Stats: ", mm_text))
+
+    def _refresh_view(self) -> None:
+        """Recompute summary statistics, apply filters/sorting, and update all panel widgets."""
+        overall = compute_candidate_summary(self._all_records)
+        filtered = filter_scoring_results(
+            self._all_records,
+            risk_classification=self._filter_risk,
+            mismatch_count=self._filter_mismatch,
+            min_mismatches=self._filter_min_mismatches,
+            max_mismatches=self._filter_max_mismatches,
+        )
+        sorted_records = sort_scoring_results(filtered, sort_by=self._sort_by)
+        self._records = sorted_records
+        filtered_summary = compute_candidate_summary(self._records)
+        self._summary_stats = overall
+        self._filtered_summary_stats = filtered_summary
+
+        self._update_summary_stats_display(overall, filtered_summary)
+
+        normalized_status = (
+            self._last_status.strip().lower()
+            if isinstance(self._last_status, str) and self._last_status.strip()
+            else None
+        )
+        err_text = (
+            self._last_error_message.strip()
+            if isinstance(self._last_error_message, str) and self._last_error_message.strip()
+            else None
+        )
+
+        if not self._all_records:
             if _has_active_app(self.scoring_table):
                 self.ensure_columns()
                 self.scoring_table.clear()
@@ -1786,8 +2451,9 @@ class ScoringResultsPanel(Container):
             self.clear_detail_view()
             return
 
+        # Compute pipeline status and summary from all loaded records
         mismatches = [
-            mm for item in self._records if (mm := _extract_mismatch_count(item)) is not None
+            mm for item in self._all_records if (mm := _extract_mismatch_count(item)) is not None
         ]
         if mismatches:
             total_mm = sum(mismatches)
@@ -1799,7 +2465,7 @@ class ScoringResultsPanel(Container):
 
         numeric_scores = [
             score
-            for item in self._records
+            for item in self._all_records
             if (score := _extract_primary_score(item)[0]) is not None
         ]
         max_severity_str = (
@@ -1808,10 +2474,16 @@ class ScoringResultsPanel(Container):
 
         incomplete_items = sum(
             1
-            for item in self._records
+            for item in self._all_records
             if _extract_primary_score(item)[0] is None
             or _format_pam_display(item) == "Unavailable"
             or _extract_mismatch_count(item) is None
+        )
+
+        filter_suffix = (
+            f" ({len(self._records)} shown after filtering)"
+            if self._has_active_filters()
+            else ""
         )
 
         if normalized_status == "failed" or err_text is not None:
@@ -1819,7 +2491,7 @@ class ScoringResultsPanel(Container):
             self.scoring_status_widget.update(
                 _bold_label(
                     "Scoring Status: ",
-                    f"Incomplete (with errors) — {len(self._records)} site(s) loaded",
+                    f"Incomplete (with errors) — {len(self._all_records)} site(s) loaded{filter_suffix}",
                 )
             )
             self.scoring_error_widget.update(
@@ -1830,8 +2502,8 @@ class ScoringResultsPanel(Container):
             self.scoring_status_widget.update(
                 _bold_label(
                     "Scoring Status: ",
-                    f"Incomplete scoring results — {len(self._records)} site(s) loaded "
-                    f"({incomplete_items} missing score, PAM, or mismatch info)",
+                    f"Incomplete scoring results — {len(self._all_records)} site(s) loaded "
+                    f"({incomplete_items} missing score, PAM, or mismatch info){filter_suffix}",
                 )
             )
             self.scoring_error_widget.update(
@@ -1845,7 +2517,7 @@ class ScoringResultsPanel(Container):
             self.scoring_status_widget.update(
                 _bold_label(
                     "Scoring Status: ",
-                    f"Incomplete scoring results — {len(self._records)} partial site(s) loaded",
+                    f"Incomplete scoring results — {len(self._all_records)} partial site(s) loaded{filter_suffix}",
                 )
             )
             self.scoring_error_widget.update(
@@ -1859,7 +2531,7 @@ class ScoringResultsPanel(Container):
             self.scoring_status_widget.update(
                 _bold_label(
                     "Scoring Status: ",
-                    f"{len(self._records)} site(s) scored and ranked",
+                    f"{len(self._all_records)} site(s) scored and ranked{filter_suffix}",
                 )
             )
             self.scoring_error_widget.update("")
@@ -1868,13 +2540,129 @@ class ScoringResultsPanel(Container):
         self.scoring_summary_widget.update(
             _bold_label(
                 "Scored Sites: ",
-                f"{len(self._records)} | Mismatches: {mm_summary} | Max Severity: {max_severity_str}",
+                f"{len(self._all_records)} | Mismatches: {mm_summary} | Max Severity: {max_severity_str}",
             )
         )
+
+        if not self._records:
+            if _has_active_app(self.scoring_table):
+                self.ensure_columns()
+                self.scoring_table.clear()
+            risk_desc, mm_desc = self._describe_active_filters()
+            self.scoring_empty_widget.update(
+                f"No candidates match the active filter (Risk: {risk_desc}, Mismatches: {mm_desc}). "
+                f"Showing 0 of {len(self._all_records)} loaded candidate(s). Reset filters to view all results."
+            )
+            self.scoring_empty_widget.display = True
+            self.scoring_ranking_header_widget.update(
+                "[b]Ranked Off-Target Candidates:[/b] 0 matching current filter"
+            )
+            self.scoring_ranking_list_widget.update(
+                "No candidates match the active filter. Adjust or reset filters to view candidates."
+            )
+            self.clear_detail_view()
+            return
+
         self.scoring_empty_widget.display = False
         self._update_ranking_display(self._records, failed=False)
         self._populate_scoring_table()
         self.show_scoring_detail(0)
+
+    def set_filters(
+        self,
+        *,
+        risk_classification: str | None = None,
+        mismatch_count: int | str | None = None,
+        min_mismatches: int | None = None,
+        max_mismatches: int | None = None,
+    ) -> list[dict]:
+        """Apply candidate risk and mismatch filters and refresh the panel."""
+        # Validate inputs using filter_scoring_results before mutating state
+        filter_scoring_results(
+            [],
+            risk_classification=risk_classification,
+            mismatch_count=mismatch_count,
+            min_mismatches=min_mismatches,
+            max_mismatches=max_mismatches,
+        )
+
+        if risk_classification is None or not str(risk_classification).strip() or str(risk_classification).strip().casefold() == "all":
+            self._filter_risk = None
+        else:
+            self._filter_risk = str(risk_classification).strip()
+
+        if mismatch_count is None:
+            self._filter_mismatch = None
+        elif isinstance(mismatch_count, str):
+            mm_s = mismatch_count.strip()
+            self._filter_mismatch = None if (not mm_s or mm_s.casefold() == "all") else mm_s
+        else:
+            self._filter_mismatch = mismatch_count
+
+        self._filter_min_mismatches = min_mismatches
+        self._filter_max_mismatches = max_mismatches
+        self._sync_controls_to_ui()
+        self._refresh_view()
+        return [dict(r) for r in self._records]
+
+    def reset_filters(self) -> list[dict]:
+        """Clear all active candidate filters while keeping loaded results and sort order."""
+        self._filter_risk = None
+        self._filter_mismatch = None
+        self._filter_min_mismatches = None
+        self._filter_max_mismatches = None
+        self._sync_controls_to_ui()
+        self._refresh_view()
+        return [dict(r) for r in self._records]
+
+    def set_sort(self, sort_by: str) -> list[dict]:
+        """Set candidate display sort order and refresh the panel."""
+        if not isinstance(sort_by, str) or sort_by not in CANDIDATE_SORT_OPTIONS:
+            raise ValueError(
+                f"Unsupported sort option: {sort_by!r}. "
+                f"Supported options: {', '.join(CANDIDATE_SORT_OPTIONS.keys())}"
+            )
+        self._sort_by = sort_by
+        self._sync_controls_to_ui()
+        self._refresh_view()
+        return [dict(r) for r in self._records]
+
+    def update_scoring(
+        self,
+        results: list[dict],
+        *,
+        status: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Populate ranked scoring summary, controls, DataTable, and detail box."""
+        self._all_records = rank_scoring_results(results)
+        self._last_status = status
+        self._last_error_message = error_message
+
+        if not self._all_records:
+            self._filter_risk = None
+            self._filter_mismatch = None
+            self._filter_min_mismatches = None
+            self._filter_max_mismatches = None
+        else:
+            available_risks = {r.casefold() for r in get_available_risk_classifications(self._all_records)}
+            has_unclassified = any(_extract_risk_classification(item) is None for item in self._all_records)
+            if self._filter_risk == "__unclassified__":
+                if not (available_risks and has_unclassified):
+                    self._filter_risk = None
+            elif self._filter_risk is not None and self._filter_risk.casefold() not in available_risks:
+                self._filter_risk = None
+
+            available_mms = set(get_available_mismatch_counts(self._all_records))
+            has_missing_mm = any(_extract_mismatch_count(item) is None for item in self._all_records)
+            if self._filter_mismatch == "__missing__":
+                if not (available_mms and has_missing_mm):
+                    self._filter_mismatch = None
+            elif isinstance(self._filter_mismatch, int) and self._filter_mismatch not in available_mms:
+                self._filter_mismatch = None
+
+        self._sync_controls_to_ui()
+        self._refresh_view()
 
     def query_one(self, selector, *args, **kwargs):
         """Query for a child widget with fallback for unmounted tests."""
@@ -1885,6 +2673,14 @@ class ScoringResultsPanel(Container):
                 "#scoring-status": self.scoring_status_widget,
                 "#scoring-error-banner": self.scoring_error_widget,
                 "#scoring-summary": self.scoring_summary_widget,
+                "#scoring-summary-totals": self.summary_totals_widget,
+                "#scoring-summary-risks": self.summary_risks_widget,
+                "#scoring-summary-mismatches": self.summary_mismatches_widget,
+                "#scoring-controls-status": self.controls_status_widget,
+                "#scoring-filter-risk": self.risk_filter_select,
+                "#scoring-filter-mismatch": self.mismatch_filter_select,
+                "#scoring-sort-select": self.sort_select,
+                "#scoring-reset-filters": self.reset_filters_button,
                 "#scoring-ranking-header": self.scoring_ranking_header_widget,
                 "#scoring-ranking-list": self.scoring_ranking_list_widget,
                 "#scoring-empty-state": self.scoring_empty_widget,
@@ -2138,6 +2934,8 @@ class GeneWeaverApp(App):
     }
 
     #alignment-detail-box,
+    #scoring-summary-stats-box,
+    #scoring-controls-box,
     #scoring-ranking-box,
     #scoring-detail-box {
         width: 100%;
@@ -2146,6 +2944,25 @@ class GeneWeaverApp(App):
         background: $surface;
         padding: 0 1;
         margin-top: 1;
+    }
+
+    #scoring-filter-row,
+    #scoring-sort-row {
+        width: 100%;
+        height: auto;
+        margin-top: 0;
+    }
+
+    #scoring-filter-risk,
+    #scoring-filter-mismatch,
+    #scoring-sort-select {
+        width: 1fr;
+    }
+
+    #scoring-reset-filters {
+        width: auto;
+        min-width: 15;
+        margin-left: 1;
     }
 
     #scoring-results-table {
@@ -2311,6 +3128,14 @@ class GeneWeaverApp(App):
                 "#scoring-status",
                 "#scoring-error-banner",
                 "#scoring-summary",
+                "#scoring-summary-totals",
+                "#scoring-summary-risks",
+                "#scoring-summary-mismatches",
+                "#scoring-controls-status",
+                "#scoring-filter-risk",
+                "#scoring-filter-mismatch",
+                "#scoring-sort-select",
+                "#scoring-reset-filters",
                 "#scoring-ranking-header",
                 "#scoring-ranking-list",
                 "#scoring-empty-state",
@@ -3323,6 +4148,52 @@ class GeneWeaverApp(App):
             sequences_scanned=sequences_scanned if isinstance(sequences_scanned, int) and not isinstance(sequences_scanned, bool) else None,
             targets_identified=targets_identified if isinstance(targets_identified, int) and not isinstance(targets_identified, bool) else None,
         )
+
+    @property
+    def filtered_scoring_results(self) -> list[dict]:
+        """Return a copy of the currently filtered and sorted scoring candidates."""
+        return [dict(item) for item in self.scoring_results_panel._records]
+
+    def set_candidate_filters(
+        self,
+        *,
+        risk_classification: str | None = None,
+        mismatch_count: int | str | None = None,
+        min_mismatches: int | None = None,
+        max_mismatches: int | None = None,
+    ) -> list[dict]:
+        """Filter displayed off-target candidates by actual risk classification and mismatch count."""
+        return self.scoring_results_panel.set_filters(
+            risk_classification=risk_classification,
+            mismatch_count=mismatch_count,
+            min_mismatches=min_mismatches,
+            max_mismatches=max_mismatches,
+        )
+
+    def reset_candidate_filters(self) -> list[dict]:
+        """Reset active candidate filters while preserving loaded scoring results."""
+        return self.scoring_results_panel.reset_filters()
+
+    def set_candidate_sort(self, sort_by: str) -> list[dict]:
+        """Set candidate display sort order (e.g. 'highest_risk', 'lowest_risk')."""
+        return self.scoring_results_panel.set_sort(sort_by)
+
+    def get_candidate_summary(self, *, filtered: bool = False) -> dict:
+        """Return summary statistics computed from actual pipeline scoring results."""
+        records = (
+            self.scoring_results_panel._records
+            if filtered
+            else self.scoring_results_panel._all_records
+        )
+        return compute_candidate_summary(records)
+
+    def get_available_risk_classifications(self) -> list[str]:
+        """Return unique actual risk classifications present in loaded scoring results."""
+        return get_available_risk_classifications(self.scoring_results_panel._all_records)
+
+    def get_available_mismatch_counts(self) -> list[int]:
+        """Return sorted unique mismatch counts present in loaded scoring results."""
+        return get_available_mismatch_counts(self.scoring_results_panel._all_records)
 
     def clear_scoring_results(self) -> None:
         """Clear scoring results and restore the empty state."""

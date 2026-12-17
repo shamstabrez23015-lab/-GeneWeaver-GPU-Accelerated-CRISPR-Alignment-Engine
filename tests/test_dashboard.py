@@ -8,9 +8,10 @@ import asyncio as _asyncio
 
 import pytest
 from textual.containers import Container
-from textual.widgets import DataTable, Footer, Header, Label, ProgressBar
+from textual.widgets import Button, DataTable, Footer, Header, Label, ProgressBar, Select
 
 from src.dashboard import (
+    CANDIDATE_SORT_OPTIONS,
     DEMO_ALIGNMENT_RESULTS,
     DEMO_LABEL_TEXT,
     BenchmarkResultsPanel,
@@ -22,9 +23,14 @@ from src.dashboard import (
     ProjectStatusPanel,
     ResultsPanel,
     ScoringResultsPanel,
+    compute_candidate_summary,
     detect_dask_availability,
+    filter_scoring_results,
     format_bytes,
+    get_available_mismatch_counts,
+    get_available_risk_classifications,
     rank_scoring_results,
+    sort_scoring_results,
 )
 
 
@@ -3740,3 +3746,409 @@ def test_unmounted_pipeline_scoring_syncs_on_mount() -> None:
             assert "PREMOUNT-1" in str(app.query_one("#scoring-ranking-list", Label).render())
 
     _run(_inner())
+
+
+# =============================================================================
+# Week 3 Day 4 Tests: Candidate Filtering, Sorting, and Summary Statistics
+# =============================================================================
+
+
+_SAMPLE_DAY4_CANDIDATES: list[dict] = [
+    {
+        "record_id": "SITE-HIGH-EXACT",
+        "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+        "off_target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+        "mismatch_count": 0,
+        "mismatch_positions": [],
+        "pam_info": "NGG (TGG)",
+        "severity_score": 0.96,
+        "severity_classification": "High",
+    },
+    {
+        "record_id": "SITE-HIGH-1MM",
+        "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+        "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+        "mismatch_count": 1,
+        "mismatch_positions": [8],
+        "pam_info": "NGG (TGG)",
+        "severity_score": 0.82,
+        "risk_level": "High",
+    },
+    {
+        "record_id": "SITE-MOD-2MM",
+        "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+        "off_target_sequence": "GAGTCCGATCAGAAGAAGAGAGG",
+        "mismatch_count": 2,
+        "mismatch_positions": [8, 19],
+        "pam_info": "NAG (AGG)",
+        "severity_score": 0.44,
+        "severity_classification": "Moderate",
+    },
+    {
+        "record_id": "SITE-LOW-3MM",
+        "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+        "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+        "mismatch_count": 3,
+        "mismatch_positions": [1, 8, 20],
+        "pam_info": "NGG (GGG)",
+        "severity_score": 0.14,
+        "risk_level": "Low",
+    },
+]
+
+
+def test_available_risk_and_mismatch_extraction_uses_actual_results_only() -> None:
+    """Verify available risk classifications and mismatch counts come strictly from actual data."""
+    assert get_available_risk_classifications([]) == []
+    assert get_available_mismatch_counts([]) == []
+
+    no_risk_candidates = [
+        {
+            "record_id": "NO-RISK-1",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 2,
+            "pam_info": "NGG",
+            "severity_score": 0.5,
+        }
+    ]
+    assert get_available_risk_classifications(no_risk_candidates) == []
+    assert get_available_mismatch_counts(no_risk_candidates) == [2]
+
+    # Orders risk classifications by highest max score down without hardcoding labels
+    assert get_available_risk_classifications(_SAMPLE_DAY4_CANDIDATES) == [
+        "High",
+        "Moderate",
+        "Low",
+    ]
+    assert get_available_mismatch_counts(_SAMPLE_DAY4_CANDIDATES) == [0, 1, 2, 3]
+
+
+def test_filter_scoring_results_by_risk_and_mismatch_count() -> None:
+    """Verify filtering by risk classification, exact mismatch count, bounds, and missing values."""
+    high_only = filter_scoring_results(_SAMPLE_DAY4_CANDIDATES, risk_classification="high")
+    assert [c["record_id"] for c in high_only] == ["SITE-HIGH-EXACT", "SITE-HIGH-1MM"]
+
+    mm_one = filter_scoring_results(_SAMPLE_DAY4_CANDIDATES, mismatch_count=1)
+    assert [c["record_id"] for c in mm_one] == ["SITE-HIGH-1MM"]
+
+    zero_mm = filter_scoring_results(_SAMPLE_DAY4_CANDIDATES, mismatch_count=0)
+    assert [c["record_id"] for c in zero_mm] == ["SITE-HIGH-EXACT"]
+
+    combined = filter_scoring_results(
+        _SAMPLE_DAY4_CANDIDATES, risk_classification="High", mismatch_count=1
+    )
+    assert [c["record_id"] for c in combined] == ["SITE-HIGH-1MM"]
+
+    ranged = filter_scoring_results(
+        _SAMPLE_DAY4_CANDIDATES, min_mismatches=1, max_mismatches=2
+    )
+    assert [c["record_id"] for c in ranged] == ["SITE-HIGH-1MM", "SITE-MOD-2MM"]
+
+    partial = [
+        {"record_id": "HAS-ALL", "mismatch_count": 1, "risk_level": "High", "severity_score": 0.8},
+        {"record_id": "MISSING-BOTH", "mismatch_count": None, "severity_score": None},
+    ]
+    assert [c["record_id"] for c in filter_scoring_results(partial, risk_classification="__unclassified__")] == [
+        "MISSING-BOTH"
+    ]
+    assert [c["record_id"] for c in filter_scoring_results(partial, mismatch_count="__missing__")] == [
+        "MISSING-BOTH"
+    ]
+
+    with pytest.raises(ValueError, match="mismatch_count"):
+        filter_scoring_results(_SAMPLE_DAY4_CANDIDATES, mismatch_count=-1)
+    with pytest.raises(ValueError, match="min_mismatches"):
+        filter_scoring_results(_SAMPLE_DAY4_CANDIDATES, min_mismatches=3, max_mismatches=1)
+
+
+def test_sort_scoring_results_consistent_with_scoring_semantics() -> None:
+    """Verify highest_risk, lowest_risk, and mismatch sorts honor scoring semantics and missing scores."""
+    mixed = [
+        {"record_id": "LOW", "mismatch_count": 3, "severity_score": 0.15},
+        {"record_id": "UNSCORED", "mismatch_count": 1, "severity_score": None},
+        {"record_id": "TIE-MORE-MM", "mismatch_count": 2, "severity_score": 0.75},
+        {"record_id": "TIE-FEWER-MM", "mismatch_count": 1, "severity_score": 0.75},
+        {"record_id": "MISSING-MM", "mismatch_count": None, "severity_score": 0.90},
+    ]
+
+    highest = sort_scoring_results(mixed, sort_by="highest_risk")
+    assert [c["record_id"] for c in highest] == [
+        "MISSING-MM",
+        "TIE-FEWER-MM",
+        "TIE-MORE-MM",
+        "LOW",
+        "UNSCORED",
+    ]
+
+    # Lowest risk first: lowest numeric score first, more mismatches lower risk on tie, unscored still last
+    lowest = sort_scoring_results(mixed, sort_by="lowest_risk")
+    assert [c["record_id"] for c in lowest] == [
+        "LOW",
+        "TIE-MORE-MM",
+        "TIE-FEWER-MM",
+        "MISSING-MM",
+        "UNSCORED",
+    ]
+
+    mm_asc = sort_scoring_results(mixed, sort_by="mismatches_asc")
+    assert [c["record_id"] for c in mm_asc] == [
+        "TIE-FEWER-MM",
+        "UNSCORED",
+        "TIE-MORE-MM",
+        "LOW",
+        "MISSING-MM",
+    ]
+
+    mm_desc = sort_scoring_results(mixed, sort_by="mismatches_desc")
+    assert [c["record_id"] for c in mm_desc] == [
+        "LOW",
+        "TIE-MORE-MM",
+        "TIE-FEWER-MM",
+        "UNSCORED",
+        "MISSING-MM",
+    ]
+
+    with pytest.raises(ValueError, match="Unsupported sort option"):
+        sort_scoring_results(mixed, sort_by="invalid_order")
+
+
+def test_compute_candidate_summary_handles_full_partial_and_empty_results() -> None:
+    """Verify summary stats calculate totals, risk counts, and mismatch stats safely."""
+    empty = compute_candidate_summary([])
+    assert empty["total_candidates"] == 0
+    assert empty["scored_candidates"] == 0
+    assert empty["risk_counts"] == {}
+    assert empty["mismatch_stats"]["known_count"] == 0
+    assert empty["mismatch_stats"]["total"] is None
+    assert empty["mismatch_stats"]["min"] is None
+    assert empty["mismatch_stats"]["max"] is None
+    assert empty["mismatch_stats"]["average"] is None
+    assert empty["score_stats"]["max"] is None
+
+    full = compute_candidate_summary(_SAMPLE_DAY4_CANDIDATES)
+    assert full["total_candidates"] == 4
+    assert full["scored_candidates"] == 4
+    assert full["unscored_candidates"] == 0
+    assert full["risk_counts"] == {"High": 2, "Moderate": 1, "Low": 1}
+    assert full["unclassified_candidates"] == 0
+    assert full["mismatch_stats"]["known_count"] == 4
+    assert full["mismatch_stats"]["total"] == 6
+    assert full["mismatch_stats"]["min"] == 0
+    assert full["mismatch_stats"]["max"] == 3
+    assert full["mismatch_stats"]["average"] == pytest.approx(1.5)
+    assert full["mismatch_stats"]["exact_match_count"] == 1
+    assert full["mismatch_stats"]["by_count"] == {0: 1, 1: 1, 2: 1, 3: 1}
+    assert full["score_stats"]["min"] == pytest.approx(0.14)
+    assert full["score_stats"]["max"] == pytest.approx(0.96)
+
+    partial = compute_candidate_summary(
+        [
+            {"record_id": "P1", "mismatch_count": 2, "severity_score": 0.5, "risk_level": "Medium"},
+            {"record_id": "P2", "mismatch_count": None, "severity_score": None},
+        ]
+    )
+    assert partial["total_candidates"] == 2
+    assert partial["scored_candidates"] == 1
+    assert partial["unscored_candidates"] == 1
+    assert partial["risk_counts"] == {"Medium": 1}
+    assert partial["unclassified_candidates"] == 1
+    assert partial["mismatch_stats"]["known_count"] == 1
+    assert partial["mismatch_stats"]["missing_count"] == 1
+    assert partial["mismatch_stats"]["average"] == pytest.approx(2.0)
+
+
+def test_dashboard_interactive_filtering_sorting_summary_and_reset() -> None:
+    """Verify interactive filter/sort controls, summary labels, 0-match filter, and reset in live app."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(115, 48)) as pilot:
+            # Empty initial state
+            assert "Total Candidates: 0" in str(app.query_one("#scoring-summary-totals", Label).render())
+            assert "None (no candidates loaded)" in str(
+                app.query_one("#scoring-summary-risks", Label).render()
+            )
+            assert "Not available" in str(
+                app.query_one("#scoring-summary-mismatches", Label).render()
+            )
+
+            # Load pipeline candidates in unsorted order
+            app.update_scoring_results(list(reversed(_SAMPLE_DAY4_CANDIDATES)))
+            await pilot.pause()
+
+            table = app.query_one("#scoring-results-table", DataTable)
+            assert table.row_count == 4
+            totals_txt = str(app.query_one("#scoring-summary-totals", Label).render())
+            risks_txt = str(app.query_one("#scoring-summary-risks", Label).render())
+            mm_txt = str(app.query_one("#scoring-summary-mismatches", Label).render())
+            assert "Total Candidates: 4" in totals_txt
+            assert "High: 2 | Moderate: 1 | Low: 1" in risks_txt
+            assert "Total: 6 | Min: 0 | Max: 3 | Avg: 1.50" in mm_txt
+            assert "Exact (0 mm): 1" in mm_txt
+
+            # Interactive sort: switch to lowest_risk via Select widget
+            sort_select = app.query_one("#scoring-sort-select", Select)
+            sort_select.value = "lowest_risk"
+            await pilot.pause()
+
+            assert [r["record_id"] for r in app.filtered_scoring_results] == [
+                "SITE-LOW-3MM",
+                "SITE-MOD-2MM",
+                "SITE-HIGH-1MM",
+                "SITE-HIGH-EXACT",
+            ]
+            assert "SITE-LOW-3MM" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+            # Biological rank #4 is preserved on lowest-risk candidate
+            assert "Rank #4 of 4" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+
+            # Interactive risk filter: High
+            risk_select = app.query_one("#scoring-filter-risk", Select)
+            risk_select.value = "High"
+            await pilot.pause()
+
+            assert table.row_count == 2
+            assert [r["record_id"] for r in app.filtered_scoring_results] == [
+                "SITE-HIGH-1MM",
+                "SITE-HIGH-EXACT",
+            ]
+            assert "Showing: 2 of 4" in str(
+                app.query_one("#scoring-summary-totals", Label).render()
+            )
+
+            # Interactive mismatch filter creating a 0-match intersection (High + 3 mismatches)
+            mm_select = app.query_one("#scoring-filter-mismatch", Select)
+            mm_select.value = "exact:3"
+            await pilot.pause()
+
+            assert table.row_count == 0
+            empty_lbl = app.query_one("#scoring-empty-state", Label)
+            assert empty_lbl.display is True
+            assert "Showing 0 of 4" in str(empty_lbl.render())
+            assert "None selected" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+            # Overall pipeline risk summary remains intact
+            assert "High: 2 | Moderate: 1 | Low: 1" in str(
+                app.query_one("#scoring-summary-risks", Label).render()
+            )
+
+            # Click Reset Filters button
+            reset_btn = app.query_one("#scoring-reset-filters", Button)
+            reset_btn.scroll_visible(animate=False)
+            await pilot.pause()
+            await pilot.click("#scoring-reset-filters")
+            await pilot.pause()
+            assert table.row_count == 4
+            assert empty_lbl.display is False
+
+    _run(_inner())
+
+
+def test_dashboard_does_not_invent_risk_labels_when_missing() -> None:
+    """Verify missing risk classifications never produce hardcoded labels in filters or summaries."""
+    unclassified_only = [
+        {
+            "record_id": "UNCL-1",
+            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+            "mismatch_count": 1,
+            "pam_info": "NGG (TGG)",
+            "severity_score": 0.72,
+        }
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(110, 42)) as pilot:
+            app.update_scoring_results(unclassified_only)
+            await pilot.pause()
+
+            assert app.get_available_risk_classifications() == []
+            risks_txt = str(app.query_one("#scoring-summary-risks", Label).render())
+            assert "Not reported" in risks_txt
+            for forbidden in ("High", "Medium", "Moderate", "Low"):
+                assert forbidden not in risks_txt
+
+            risk_select = app.query_one("#scoring-filter-risk", Select)
+            # Only the All option exists; no fabricated risk categories
+            assert len(risk_select._options) == 1
+
+    _run(_inner())
+
+
+def test_unmounted_filter_and_sort_persist_after_mount() -> None:
+    """Verify filters and sort set before mount stay applied once the Textual app mounts."""
+    async def _inner():
+        app = GeneWeaverApp()
+        app.update_scoring_results(_SAMPLE_DAY4_CANDIDATES)
+        app.set_candidate_filters(risk_classification="High")
+        app.set_candidate_sort("mismatches_desc")
+
+        async with app.run_test(size=(115, 48)) as pilot:
+            await pilot.pause()
+            assert [r["record_id"] for r in app.filtered_scoring_results] == [
+                "SITE-HIGH-1MM",
+                "SITE-HIGH-EXACT",
+            ]
+            assert app.query_one("#scoring-results-table", DataTable).row_count == 2
+            assert app.query_one("#scoring-filter-risk", Select).value == "High"
+            assert app.query_one("#scoring-sort-select", Select).value == "mismatches_desc"
+
+    _run(_inner())
+
+
+def test_all_week3_day4_widget_ids_unique() -> None:
+    """Verify zero widget ID collisions including all Week 3 Day 4 summary and control widgets."""
+    app = GeneWeaverApp()
+    all_ids: list[str] = []
+
+    def collect_ids(widget) -> None:
+        if getattr(widget, "id", None):
+            all_ids.append(widget.id)
+        for child in getattr(widget, "_pending_children", []):
+            collect_ids(child)
+        if isinstance(
+            widget,
+            (
+                ProjectStatusPanel,
+                GpuStatusPanel,
+                GpuMemoryPanel,
+                DistributedStatusPanel,
+                ProcessingInfoPanel,
+                ResultsPanel,
+                ScoringResultsPanel,
+                BenchmarkResultsPanel,
+            ),
+        ):
+            for composed_child in widget.compose():
+                collect_ids(composed_child)
+
+    for top_w in app.compose():
+        collect_ids(top_w)
+
+    assert len(all_ids) == len(set(all_ids)), f"Duplicate widget IDs detected: {all_ids}"
+    for expected_id in (
+        "scoring-summary-stats-box",
+        "scoring-summary-totals",
+        "scoring-summary-risks",
+        "scoring-summary-mismatches",
+        "scoring-controls-box",
+        "scoring-controls-status",
+        "scoring-filter-row",
+        "scoring-sort-row",
+        "scoring-filter-risk",
+        "scoring-filter-mismatch",
+        "scoring-sort-select",
+        "scoring-reset-filters",
+    ):
+        assert expected_id in all_ids
+    assert set(CANDIDATE_SORT_OPTIONS.keys()) == {
+        "highest_risk",
+        "lowest_risk",
+        "mismatches_asc",
+        "mismatches_desc",
+    }

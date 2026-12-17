@@ -1162,3 +1162,130 @@ def test_integration_week3_day3_pipeline_ranking_incomplete_and_failure_flow() -
             )
 
     _run(_inner())
+
+
+def test_integration_week3_day4_filtering_sorting_summary_and_dask_preserved() -> None:
+    """Verify Day 4 filtering, sorting, and summary stats integrate cleanly while Dask/progress stay intact."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(115, 48)) as pilot:
+            # Phase 1: Pipeline results with Dask workers, progress, and classified off-target candidates
+            app.update_pipeline_results(
+                {
+                    "status": "completed",
+                    "genome_batch": "hg38_chr7.fa",
+                    "sequences_scanned": 4200,
+                    "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                    "distributed_status": {
+                        "dask_available": True,
+                        "scheduler_available": True,
+                        "state": "Completed",
+                        "workers": [
+                            {"name": "dask-gpu-1", "status": "idle", "nthreads": 4},
+                            {"name": "dask-gpu-2", "status": "idle", "nthreads": 4},
+                        ],
+                        "running_tasks": 0,
+                        "pending_tasks": 0,
+                        "completed_tasks": 12,
+                        "failed_tasks": 0,
+                        "total_tasks": 12,
+                        "scheduler_address": "tcp://127.0.0.1:8786",
+                    },
+                    "scoring_results": [
+                        {
+                            "record_id": "CAND-LOW",
+                            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                            "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+                            "mismatch_count": 3,
+                            "mismatch_positions": [1, 8, 20],
+                            "pam_info": "NGG (GGG)",
+                            "severity_score": 0.12,
+                            "risk_level": "Low",
+                        },
+                        {
+                            "record_id": "CAND-HIGH",
+                            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                            "off_target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                            "mismatch_count": 0,
+                            "mismatch_positions": [],
+                            "pam_info": "NGG (TGG)",
+                            "pam_valid": True,
+                            "severity_score": 0.95,
+                            "risk_level": "High",
+                        },
+                        {
+                            "record_id": "CAND-MED",
+                            "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                            "off_target_sequence": "GAGTCCGATCAGAAGAAGAGAGG",
+                            "mismatch_count": 2,
+                            "mismatch_positions": [8, 19],
+                            "pam_info": "NAG (AGG)",
+                            "severity_score": 0.48,
+                            "risk_level": "Medium",
+                        },
+                    ],
+                }
+            )
+            await pilot.pause()
+
+            # Verify Dask worker and processing progress displays remain intact
+            assert app.active_worker_count == 2
+            assert "2" in str(
+                app.query_one("#distributed-active-workers-count", Label).render()
+            )
+            assert app.query_one("#distributed-progress-bar", ProgressBar).progress == 100
+            assert app.query_one("#alignment-progress", ProgressBar).progress == 100
+            assert "Completed" in str(app.query_one("#scan-status", Label).render())
+
+            # Verify summary statistics calculated from actual pipeline results
+            summary = app.get_candidate_summary()
+            assert summary["total_candidates"] == 3
+            assert summary["risk_counts"] == {"High": 1, "Medium": 1, "Low": 1}
+            assert summary["mismatch_stats"]["min"] == 0
+            assert summary["mismatch_stats"]["max"] == 3
+            assert summary["mismatch_stats"]["total"] == 5
+            assert summary["mismatch_stats"]["average"] == pytest.approx(5 / 3)
+            assert "Total Candidates: 3" in str(
+                app.query_one("#scoring-summary-totals", Label).render()
+            )
+            assert "High: 1 | Medium: 1 | Low: 1" in str(
+                app.query_one("#scoring-summary-risks", Label).render()
+            )
+
+            # Phase 2: Sort lowest-risk first and verify table & detail view update
+            app.set_candidate_sort("lowest_risk")
+            assert [r["record_id"] for r in app.filtered_scoring_results] == [
+                "CAND-LOW",
+                "CAND-MED",
+                "CAND-HIGH",
+            ]
+            assert "CAND-LOW" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+
+            # Phase 3: Filter by risk classification and mismatch count
+            filtered = app.set_candidate_filters(risk_classification="Medium")
+            assert [r["record_id"] for r in filtered] == ["CAND-MED"]
+            assert app.query_one("#scoring-results-table", DataTable).row_count == 1
+            assert "Showing: 1 of 3" in str(
+                app.query_one("#scoring-summary-totals", Label).render()
+            )
+
+            filtered_mm = app.set_candidate_filters(mismatch_count=0)
+            assert [r["record_id"] for r in filtered_mm] == ["CAND-HIGH"]
+
+            # Reset filters restores all 3 in current sort order
+            restored = app.reset_candidate_filters()
+            assert len(restored) == 3
+            assert app.query_one("#scoring-results-table", DataTable).row_count == 3
+
+            # Phase 4: Empty pipeline results clear summary & available filters safely
+            app.update_pipeline_results({"status": "completed", "scoring_results": []})
+            empty_summary = app.get_candidate_summary()
+            assert empty_summary["total_candidates"] == 0
+            assert empty_summary["risk_counts"] == {}
+            assert app.get_available_risk_classifications() == []
+            assert app.get_available_mismatch_counts() == []
+            assert app.query_one("#scoring-empty-state", Label).display is True
+
+    _run(_inner())
