@@ -111,24 +111,83 @@ class ProjectStatusPanel(Container):
         super().__init__(*args, **kwargs)
         self.border_title = "Project Status"
         self._current_status: str = "Not started"
+        self.project_status_widget = Label(
+            "[b]Project status:[/b] Ready",
+            id="status-project",
+            classes="stat-line",
+        )
+        self.genome_widget = Label(
+            "[b]Genome file:[/b] Not loaded",
+            id="status-genome",
+            classes="stat-line",
+        )
         self.scan_status_widget = Label(
             f"[b]Scan status:[/b] {self._current_status}",
             id="scan-status",
             classes="stat-line",
         )
+        self.cpu_engine_widget = Label(
+            "[b]CPU engine:[/b] Not started",
+            id="status-cpu-engine",
+            classes="stat-line",
+        )
+        self.gpu_engine_widget = Label(
+            "[b]GPU engine:[/b] Not connected",
+            id="status-gpu-engine",
+            classes="stat-line",
+        )
+        self.gpu_memory_widget = Label(
+            "[b]GPU memory:[/b] Not available yet",
+            id="status-gpu-memory",
+            classes="stat-line",
+        )
 
     def compose(self) -> ComposeResult:
-        yield Label("[b]Project status:[/b] Ready", id="status-project", classes="stat-line")
-        yield Label("[b]Genome file:[/b] Not loaded", id="status-genome", classes="stat-line")
+        yield self.project_status_widget
+        yield self.genome_widget
         yield self.scan_status_widget
-        yield Label("[b]CPU engine:[/b] Not started", id="status-cpu-engine", classes="stat-line")
-        yield Label("[b]GPU engine:[/b] Not connected", id="status-gpu-engine", classes="stat-line")
-        yield Label("[b]GPU memory:[/b] Not available yet", id="status-gpu-memory", classes="stat-line")
+        yield self.cpu_engine_widget
+        yield self.gpu_engine_widget
+        yield self.gpu_memory_widget
 
     def update_status(self, status: str) -> None:
         """Update the scan status label display."""
         self._current_status = status
         self.scan_status_widget.update(f"[b]Scan status:[/b] {status}")
+
+    def update_genome_file(self, genome_file: str | None) -> None:
+        """Update the loaded genome file label display."""
+        text = genome_file.strip() if isinstance(genome_file, str) and genome_file.strip() else "Not loaded"
+        self.genome_widget.update(_bold_label("Genome file: ", text))
+
+    def update_cpu_engine(self, status: str) -> None:
+        """Update the CPU engine status label display."""
+        self.cpu_engine_widget.update(_bold_label("CPU engine: ", status))
+
+    def update_gpu_engine(self, status: str) -> None:
+        """Update the GPU engine status label display."""
+        self.gpu_engine_widget.update(_bold_label("GPU engine: ", status))
+
+    def update_gpu_memory_summary(self, summary: str) -> None:
+        """Update the sidebar GPU memory summary label display."""
+        self.gpu_memory_widget.update(_bold_label("GPU memory: ", summary))
+
+    def query_one(self, selector, *args, **kwargs):
+        """Query for a child widget with fallback for unmounted tests."""
+        try:
+            return super().query_one(selector, *args, **kwargs)
+        except Exception:
+            mapping = {
+                "#status-project": self.project_status_widget,
+                "#status-genome": self.genome_widget,
+                "#scan-status": self.scan_status_widget,
+                "#status-cpu-engine": self.cpu_engine_widget,
+                "#status-gpu-engine": self.gpu_engine_widget,
+                "#status-gpu-memory": self.gpu_memory_widget,
+            }
+            if selector in mapping:
+                return mapping[selector]
+            raise
 
 
 class GpuStatusPanel(Container):
@@ -353,6 +412,17 @@ def detect_dask_availability(client=None) -> dict:
     }
 
 
+def _first_non_empty_text(mapping: dict, keys: tuple[str, ...]) -> str | None:
+    """Return the first non-None, non-blank stringified value for ``keys`` in ``mapping``."""
+    for key in keys:
+        val = mapping.get(key)
+        if val is not None and not isinstance(val, (dict, list, tuple, set)):
+            text = str(val).strip()
+            if text:
+                return text
+    return None
+
+
 def _summarize_dask_workers(
     workers: list | tuple | dict | int | None,
 ) -> tuple[int | None, str, str]:
@@ -364,20 +434,27 @@ def _summarize_dask_workers(
         return None, "Not reported", "Not reported"
 
     if isinstance(workers, int):
+        if workers == 0:
+            return 0, "0 active", "No active workers connected"
         return workers, f"{workers} active", f"{workers} active worker(s) reported"
 
     entries: list[tuple[str, str | None]] = []
     if isinstance(workers, dict):
         for addr, meta in workers.items():
             if isinstance(meta, dict):
-                label = str(meta.get("name") or meta.get("id") or addr)
+                label = _first_non_empty_text(meta, ("name", "id")) or str(addr)
                 w_status = meta.get("status")
                 threads = meta.get("nthreads")
                 extra_parts = []
-                if w_status is not None:
-                    extra_parts.append(str(w_status))
+                if w_status is not None and str(w_status).strip():
+                    extra_parts.append(str(w_status).strip())
                 if threads is not None and not isinstance(threads, bool):
                     extra_parts.append(f"{threads}t")
+                resources = meta.get("resources")
+                if isinstance(resources, dict) and resources:
+                    res_parts = [f"{k}:{v}" for k, v in resources.items() if v is not None]
+                    if res_parts:
+                        extra_parts.append(", ".join(res_parts))
                 detail = ", ".join(extra_parts) if extra_parts else None
                 entries.append((label, detail))
             else:
@@ -385,14 +462,19 @@ def _summarize_dask_workers(
     else:
         for item in workers:
             if isinstance(item, dict):
-                label = str(item.get("name") or item.get("id") or item.get("address") or "worker")
+                label = _first_non_empty_text(item, ("name", "id", "address")) or "worker"
                 w_status = item.get("status")
                 threads = item.get("nthreads")
                 extra_parts = []
-                if w_status is not None:
-                    extra_parts.append(str(w_status))
+                if w_status is not None and str(w_status).strip():
+                    extra_parts.append(str(w_status).strip())
                 if threads is not None and not isinstance(threads, bool):
                     extra_parts.append(f"{threads}t")
+                resources = item.get("resources")
+                if isinstance(resources, dict) and resources:
+                    res_parts = [f"{k}:{v}" for k, v in resources.items() if v is not None]
+                    if res_parts:
+                        extra_parts.append(", ".join(res_parts))
                 detail = ", ".join(extra_parts) if extra_parts else None
                 entries.append((label, detail))
             else:
@@ -541,7 +623,7 @@ def _extract_primary_score(item: dict) -> tuple[float | None, str | None]:
 
 def _extract_mismatch_count(item: dict) -> int | None:
     """Return non-negative mismatch count from a candidate dict, or None if unavailable."""
-    for key in ("mismatch_count", "mismatches"):
+    for key in ("mismatch_count", "mismatches", "num_mismatches"):
         val = item.get(key)
         if val is not None and not isinstance(val, bool) and isinstance(val, int) and val >= 0:
             return val
@@ -577,7 +659,12 @@ def _format_pam_display(item: dict, *, include_score: bool = False) -> str:
             or pam_info.get("canonical_pam")
             or pam_info.get("expected_pam")
         )
-        pam_seq = pam_info.get("pam_sequence") or pam_info.get("sequence") or pam_info.get("pam")
+        pam_seq = (
+            pam_info.get("pam_sequence")
+            or pam_info.get("sequence")
+            or pam_info.get("matched_pam")
+            or pam_info.get("pam")
+        )
         pam_status = pam_info.get("pam_status") or pam_info.get("status")
         type_str = str(pam_type).strip() if pam_type is not None and str(pam_type).strip() else ""
         seq_str = str(pam_seq).strip() if pam_seq is not None and str(pam_seq).strip() else ""
@@ -590,7 +677,7 @@ def _format_pam_display(item: dict, *, include_score: bool = False) -> str:
         elif pam_status is not None and str(pam_status).strip():
             parts.append(str(pam_status).strip())
 
-        for vkey in ("pam_valid", "valid", "has_valid_pam", "is_valid_pam", "pam_match"):
+        for vkey in ("pam_valid", "valid", "has_valid_pam", "is_valid_pam", "pam_match", "is_canonical", "canonical"):
             if isinstance(pam_info.get(vkey), bool):
                 dict_valid = pam_info[vkey]
                 break
@@ -600,10 +687,19 @@ def _format_pam_display(item: dict, *, include_score: bool = False) -> str:
                 dict_score_label = slabel
                 break
     elif pam_info is not None and str(pam_info).strip():
-        parts.append(str(pam_info).strip())
+        pam_text = str(pam_info).strip()
+        extra_seq = item.get("pam_sequence") or item.get("matched_pam")
+        if (
+            extra_seq is not None
+            and str(extra_seq).strip()
+            and str(extra_seq).strip() not in pam_text
+            and "(" not in pam_text
+        ):
+            pam_text = f"{pam_text} ({str(extra_seq).strip()})"
+        parts.append(pam_text)
     else:
         pam_type = item.get("pam_type") or item.get("canonical_pam") or item.get("expected_pam")
-        pam_seq = item.get("pam_sequence") or item.get("pam")
+        pam_seq = item.get("pam_sequence") or item.get("matched_pam") or item.get("pam")
         pam_status = item.get("pam_status")
         type_str = str(pam_type).strip() if pam_type is not None and str(pam_type).strip() else ""
         seq_str = str(pam_seq).strip() if pam_seq is not None and str(pam_seq).strip() else ""
@@ -617,7 +713,7 @@ def _format_pam_display(item: dict, *, include_score: bool = False) -> str:
             parts.append(str(pam_status).strip())
 
     applied_valid = False
-    for valid_key in ("pam_valid", "has_valid_pam", "is_valid_pam", "pam_match"):
+    for valid_key in ("pam_valid", "has_valid_pam", "is_valid_pam", "pam_match", "is_canonical", "canonical"):
         valid_val = item.get(valid_key)
         if isinstance(valid_val, bool):
             validity_label = "Valid" if valid_val else "Invalid"
@@ -653,8 +749,14 @@ def _format_pam_display(item: dict, *, include_score: bool = False) -> str:
 def _normalize_scoring_item(item: dict) -> dict:
     """Normalize optional/alternate scoring keys safely without inventing missing metrics."""
     normalized = dict(item)
+    if "record_id" not in normalized or normalized.get("record_id") is None:
+        for alt in ("seq_id", "sequence_id", "id", "site_id"):
+            if normalized.get(alt) is not None and str(normalized[alt]).strip():
+                normalized["record_id"] = str(normalized[alt]).strip()
+                break
+
     if "target_sequence" not in normalized:
-        for alt in ("target", "guide_sequence", "sgRNA"):
+        for alt in ("target", "guide_sequence", "sgRNA", "query_sequence", "guide", "protospacer"):
             if isinstance(normalized.get(alt), str) and normalized[alt].strip():
                 normalized["target_sequence"] = normalized[alt].strip()
                 break
@@ -662,7 +764,14 @@ def _normalize_scoring_item(item: dict) -> dict:
             normalized["target_sequence"] = None
 
     if "off_target_sequence" not in normalized:
-        for alt in ("matched_sequence", "sequence", "off_target"):
+        for alt in (
+            "matched_sequence",
+            "sequence",
+            "off_target",
+            "aligned_sequence",
+            "site_sequence",
+            "candidate_sequence",
+        ):
             if isinstance(normalized.get(alt), str) and normalized[alt].strip():
                 normalized["off_target_sequence"] = normalized[alt].strip()
                 break
@@ -706,6 +815,8 @@ _RISK_CLASSIFICATION_KEYS: tuple[str, ...] = (
     "risk_classification",
     "classification",
     "risk_category",
+    "off_target_risk",
+    "risk_tier",
     "risk",
 )
 
@@ -1448,6 +1559,10 @@ class ResultsPanel(Container):
         ("Mismatch Count", 14),
     ]
 
+    _DEFAULT_PLACEHOLDER_TEXT: str = (
+        "Detailed alignment matches will appear here once scanning begins."
+    )
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.border_title = "Alignment Results"
@@ -1470,7 +1585,7 @@ class ResultsPanel(Container):
         )
         self.demo_label.display = False
         self.placeholder_label = Label(
-            "Detailed alignment matches will appear here once scanning begins.",
+            self._DEFAULT_PLACEHOLDER_TEXT,
             id="results-placeholder",
             classes="results-empty",
         )
@@ -1535,6 +1650,8 @@ class ResultsPanel(Container):
         self,
         records: list[dict],
         target_sequence: str | None = None,
+        *,
+        empty_message: str | None = None,
     ) -> None:
         """Update summary labels, placeholder visibility, and selected alignment detail."""
         self._records = [dict(r) for r in records]
@@ -1543,6 +1660,7 @@ class ResultsPanel(Container):
         if not self._records:
             self.mismatch_summary_label.update("[b]Mismatch counts:[/b] None recorded")
             self.results_status_label.update("[b]Alignment results:[/b] No results available")
+            self.placeholder_label.update(empty_message or self._DEFAULT_PLACEHOLDER_TEXT)
             self.placeholder_label.display = True
             self.clear_detail_view()
             return
@@ -1858,6 +1976,8 @@ class ScoringResultsPanel(Container):
             self._refresh_view()
         elif select_id == "scoring-filter-mismatch":
             val = event.value
+            if val == "__range__":
+                return
             if val in (None, Select.NULL, "all"):
                 self._filter_mismatch = None
             elif val == "__missing__":
@@ -1909,7 +2029,13 @@ class ScoringResultsPanel(Container):
             "[b]Calculated Scores:[/b] Not available"
         )
 
-    def _update_ranking_display(self, records: list[dict], *, failed: bool = False) -> None:
+    def _update_ranking_display(
+        self,
+        records: list[dict],
+        *,
+        failed: bool = False,
+        status: str | None = None,
+    ) -> None:
         """Render a concise, beginner-friendly ranked off-target leaderboard."""
         if not records:
             self.scoring_ranking_header_widget.update(
@@ -1918,6 +2044,14 @@ class ScoringResultsPanel(Container):
             if failed:
                 self.scoring_ranking_list_widget.update(
                     "Ranking unavailable because processing or scoring failed."
+                )
+            elif status == "incomplete":
+                self.scoring_ranking_list_widget.update(
+                    "No ranked candidates available because processing ended with incomplete results."
+                )
+            elif status == "completed":
+                self.scoring_ranking_list_widget.update(
+                    "No off-target candidates were found in this completed scan."
                 )
             else:
                 self.scoring_ranking_list_widget.update(
@@ -2037,7 +2171,8 @@ class ScoringResultsPanel(Container):
         )
         primary_score, primary_label = _extract_primary_score(item)
         rank_val = item.get("_display_rank")
-        rank_prefix = f"Rank #{rank_val} of {len(self._records)}" if rank_val is not None else "Unranked"
+        total_loaded = len(self._all_records) if self._all_records else len(self._records)
+        rank_prefix = f"Rank #{rank_val} of {total_loaded}" if rank_val is not None else "Unranked"
 
         if offtarget_seq is not None:
             mismatch_indices = _resolve_mismatch_indices(
@@ -2067,10 +2202,12 @@ class ScoringResultsPanel(Container):
             if _is_valid_number(sev_raw) or primary_score is None
             else f"{primary_label} Score: {primary_score:.4f}"
         )
+        risk_cls = _extract_risk_classification(item)
+        header_risk_suffix = f" | Risk: {risk_cls}" if risk_cls is not None else ""
         self.scoring_detail_header_widget.update(
             _bold_label(
                 "Selected Scored Site: ",
-                f"{rank_prefix} | {site_label}{coord_suffix} | {header_score_text}",
+                f"{rank_prefix} | {site_label}{coord_suffix} | {header_score_text}{header_risk_suffix}",
             )
         )
 
@@ -2191,7 +2328,7 @@ class ScoringResultsPanel(Container):
                     _resolve_mismatch_indices(
                         offtarget_seq,
                         mismatch_positions=item.get("mismatch_positions"),
-                        target_sequence=target_seq if target_raw is not None else None,
+                        target_sequence=target_seq if target_raw is not None and str(target_raw).strip() else None,
                     )
                 )
                 formatted_offtarget: Content | str = _format_highlighted_sequence(
@@ -2207,6 +2344,8 @@ class ScoringResultsPanel(Container):
                 pam_display,
                 score_display,
             )
+        if self.scoring_table.row_count > 0:
+            self.scoring_table.move_cursor(row=0)
 
     def _has_active_filters(self) -> bool:
         """Return True when any candidate filter is currently active."""
@@ -2277,6 +2416,10 @@ class ScoringResultsPanel(Container):
             candidate_val = f"exact:{self._filter_mismatch}"
             if any(v == candidate_val for _, v in mm_options):
                 target_mm_val = candidate_val
+        elif self._filter_min_mismatches is not None or self._filter_max_mismatches is not None:
+            _, mm_desc = self._describe_active_filters()
+            mm_options.append((f"Mismatches: {mm_desc} (range)", "__range__"))
+            target_mm_val = "__range__"
 
         if self.risk_filter_select.is_mounted:
             with self.risk_filter_select.prevent(Select.Changed):
@@ -2305,12 +2448,25 @@ class ScoringResultsPanel(Container):
 
         total_all = overall["total_candidates"]
         total_shown = filtered["total_candidates"]
+        normalized_status = (
+            self._last_status.strip().lower()
+            if isinstance(self._last_status, str) and self._last_status.strip()
+            else None
+        )
         if total_all == 0:
             self.summary_totals_widget.update(
                 "[b]Total Candidates:[/b] 0 | [b]Scored:[/b] 0 | [b]Score Range:[/b] Not available"
             )
+            if normalized_status == "failed":
+                empty_risk_msg = "Unavailable (processing failed)"
+            elif normalized_status == "incomplete":
+                empty_risk_msg = "Unavailable (incomplete results)"
+            elif normalized_status == "completed":
+                empty_risk_msg = "None (0 off-target candidates found)"
+            else:
+                empty_risk_msg = "None (no candidates loaded)"
             self.summary_risks_widget.update(
-                "[b]Risk Categories:[/b] None (no candidates loaded)"
+                _bold_label("Risk Categories: ", empty_risk_msg)
             )
             self.summary_mismatches_widget.update(
                 "[b]Mismatch Stats:[/b] Not available"
@@ -2326,11 +2482,14 @@ class ScoringResultsPanel(Container):
         else:
             score_range = "Not available"
 
-        showing_part = (
-            f" | Showing: {total_shown} of {total_all}"
-            if self._has_active_filters()
-            else ""
-        )
+        has_filters = self._has_active_filters()
+        showing_part = f" | Showing: {total_shown} of {total_all}" if has_filters else ""
+        filtered_score_part = ""
+        if has_filters and total_shown > 0 and filtered["score_stats"]["min"] is not None:
+            f_stats = filtered["score_stats"]
+            filtered_score_part = (
+                f" | Filtered Score: {f_stats['min']:.4f}–{f_stats['max']:.4f}"
+            )
         unscored_part = (
             f" ({overall['unscored_candidates']} unscored)"
             if overall["unscored_candidates"] > 0
@@ -2340,7 +2499,7 @@ class ScoringResultsPanel(Container):
             _bold_label(
                 "Total Candidates: ",
                 f"{total_all}{showing_part} | Scored: {overall['scored_candidates']}{unscored_part} | "
-                f"Score Range: {score_range}",
+                f"Score Range: {score_range}{filtered_score_part}",
             )
         )
 
@@ -2413,7 +2572,7 @@ class ScoringResultsPanel(Container):
                 self.scoring_empty_widget.update(
                     f"Scoring did not succeed: {detail_err}"
                 )
-                self._update_ranking_display([], failed=True)
+                self._update_ranking_display([], failed=True, status="failed")
             elif normalized_status == "incomplete":
                 detail_warn = err_text or "Processing stopped before scoring results were collected."
                 self.scoring_status_widget.update(
@@ -2424,7 +2583,7 @@ class ScoringResultsPanel(Container):
                 )
                 self.scoring_error_widget.display = True
                 self.scoring_empty_widget.update(detail_warn)
-                self._update_ranking_display([], failed=False)
+                self._update_ranking_display([], failed=False, status="incomplete")
             elif normalized_status == "completed":
                 self.scoring_status_widget.update(
                     "[b]Scoring Status:[/b] Completed — 0 off-target candidates found"
@@ -2434,7 +2593,7 @@ class ScoringResultsPanel(Container):
                 self.scoring_empty_widget.update(
                     "Processing completed successfully with 0 off-target candidates found."
                 )
-                self._update_ranking_display([], failed=False)
+                self._update_ranking_display([], failed=False, status="completed")
             else:
                 self.scoring_status_widget.update(
                     "[b]Scoring Status:[/b] No scoring results available"
@@ -2442,7 +2601,7 @@ class ScoringResultsPanel(Container):
                 self.scoring_error_widget.update("")
                 self.scoring_error_widget.display = False
                 self.scoring_empty_widget.update(self._DEFAULT_EMPTY_TEXT)
-                self._update_ranking_display([], failed=False)
+                self._update_ranking_display([], failed=False, status=None)
 
             self.scoring_summary_widget.update(
                 "[b]Scored Sites:[/b] 0 | [b]Mismatches:[/b] -- | [b]Max Severity:[/b] Not available"
@@ -2488,6 +2647,10 @@ class ScoringResultsPanel(Container):
 
         if normalized_status == "failed" or err_text is not None:
             banner_msg = err_text or "Partial results shown after task failure."
+            if incomplete_items > 0 and "missing score, PAM, or mismatch" not in banner_msg:
+                banner_msg = (
+                    f"{banner_msg} ({incomplete_items} candidate(s) also missing score, PAM, or mismatch fields)"
+                )
             self.scoring_status_widget.update(
                 _bold_label(
                     "Scoring Status: ",
@@ -2537,10 +2700,11 @@ class ScoringResultsPanel(Container):
             self.scoring_error_widget.update("")
             self.scoring_error_widget.display = False
 
+        shown_suffix = f" ({len(self._records)} shown)" if self._has_active_filters() else ""
         self.scoring_summary_widget.update(
             _bold_label(
                 "Scored Sites: ",
-                f"{len(self._all_records)} | Mismatches: {mm_summary} | Max Severity: {max_severity_str}",
+                f"{len(self._all_records)}{shown_suffix} | Mismatches: {mm_summary} | Max Severity: {max_severity_str}",
             )
         )
 
@@ -3057,8 +3221,15 @@ class GeneWeaverApp(App):
         try:
             return super().query_one(selector, *args, **kwargs)
         except Exception:
-            if selector == "#scan-status" and hasattr(self, "project_status_panel"):
-                return self.project_status_panel.scan_status_widget
+            if selector in (
+                "#scan-status",
+                "#status-project",
+                "#status-genome",
+                "#status-cpu-engine",
+                "#status-gpu-engine",
+                "#status-gpu-memory",
+            ) and hasattr(self, "project_status_panel"):
+                return self.project_status_panel.query_one(selector, *args, **kwargs)
             if selector in (
                 "#alignment-progress",
                 "#label-progress",
@@ -3211,6 +3382,12 @@ class GeneWeaverApp(App):
             display_device = None  # keep existing device label unchanged
 
         self.gpu_status_panel.update_status(status, display_device)
+        gpu_engine_summary = (
+            f"Available ({display_device})"
+            if status == "Available" and display_device
+            else status
+        )
+        self.project_status_panel.update_gpu_engine(gpu_engine_summary)
 
         try:
             status_widget = super().query_one("#gpu-status", Label)
@@ -3289,6 +3466,10 @@ class GeneWeaverApp(App):
             used=used_str,
             free=free_str,
         )
+        if status == "Available":
+            self.project_status_panel.update_gpu_memory_summary(f"{used_str} / {total_str} used")
+        else:
+            self.project_status_panel.update_gpu_memory_summary("Unavailable")
 
         try:
             self.query_one("#gpu-memory-status", Label).update(
@@ -3403,6 +3584,9 @@ class GeneWeaverApp(App):
                 error_message.strip() if error_message.strip() else None
             )
 
+        if genome_batch is not None:
+            self.project_status_panel.update_genome_file(genome_batch)
+
         self.processing_info_panel.update_processing_info(
             status_message=message if status is None else None,
             error_message=error_message,
@@ -3415,6 +3599,8 @@ class GeneWeaverApp(App):
         self,
         results: list[dict],
         target_sequence: str | None = None,
+        *,
+        empty_message: str | None = None,
     ) -> None:
         """Populate the alignment results table and sequence comparison detail view.
 
@@ -3475,7 +3661,11 @@ class GeneWeaverApp(App):
                 str(row["mismatch_count"]),
             )
 
-        self.results_panel.set_alignment_records(results, target_sequence=target_sequence)
+        self.results_panel.set_alignment_records(
+            results,
+            target_sequence=target_sequence,
+            empty_message=empty_message,
+        )
 
     def refresh_distributed_status(self, client=None) -> dict:
         """Detect Dask availability in the current environment and update the panel."""
@@ -3552,6 +3742,9 @@ class GeneWeaverApp(App):
         total_tasks: int | None,
         message: str | None,
         error_message: str | None,
+        dask_available: bool | None = None,
+        scheduler_available: bool | None = None,
+        active_workers: int | None = None,
     ) -> tuple[str, str | None, str | None]:
         """Determine honest distributed state, message, and error banner without masking failures."""
         msg_clean = str(message).strip() if message is not None and str(message).strip() else None
@@ -3574,6 +3767,20 @@ class GeneWeaverApp(App):
             state == "Completed"
             and pending_tasks is not None
             and pending_tasks > 0
+        )
+        workers_unavailable_active = (
+            scheduler_available is True
+            and active_workers == 0
+            and (
+                state in ("Running", "Incomplete", "Failed")
+                or (pending_tasks is not None and pending_tasks > 0)
+                or (
+                    state == "Completed"
+                    and total_tasks is not None
+                    and total_tasks > 0
+                    and (completed_tasks or 0) == 0
+                )
+            )
         )
 
         if has_failures:
@@ -3599,12 +3806,29 @@ class GeneWeaverApp(App):
                     )
                 else:
                     err_clean = msg_clean or "Incomplete processing: pending tasks remain."
+        elif workers_unavailable_active:
+            if state == "Completed":
+                effective_state = "Failed"
+            if err_clean is None:
+                err_clean = (
+                    msg_clean
+                    or "No active Dask workers available; distributed tasks cannot execute."
+                )
         elif state == "Failed":
             if err_clean is None:
                 err_clean = msg_clean or "Distributed task execution failed."
         elif state == "Incomplete":
             if err_clean is None:
                 err_clean = msg_clean or "Distributed processing incomplete; partial results may exist."
+
+        if (
+            err_clean is None
+            and dask_available is not False
+            and scheduler_available is True
+            and active_workers == 0
+            and state == "Running"
+        ):
+            err_clean = "No active Dask workers available; waiting for workers."
 
         resolved_message = msg_clean if msg_clean is not None else err_clean
         return effective_state, resolved_message, err_clean
@@ -3694,17 +3918,6 @@ class GeneWeaverApp(App):
             )
         )
 
-        effective_state, resolved_message, error_banner = self._resolve_distributed_state_and_error(
-            state=state,
-            completed_tasks=completed_tasks,
-            pending_tasks=pending_tasks,
-            running_tasks=running_tasks,
-            failed_tasks=failed_tasks,
-            total_tasks=total_tasks,
-            message=status.get("message"),
-            error_message=status.get("error_message") or status.get("error"),
-        )
-
         scheduler_address = status.get("scheduler_address")
 
         dask_text = "Available" if dask_available else "Unavailable"
@@ -3731,6 +3944,20 @@ class GeneWeaverApp(App):
             else:
                 worker_availability = "Unavailable"
                 active_workers_str = "0"
+
+        effective_state, resolved_message, error_banner = self._resolve_distributed_state_and_error(
+            state=state,
+            completed_tasks=completed_tasks,
+            pending_tasks=pending_tasks,
+            running_tasks=running_tasks,
+            failed_tasks=failed_tasks,
+            total_tasks=total_tasks,
+            message=status.get("message"),
+            error_message=status.get("error_message") or status.get("error"),
+            dask_available=dask_available,
+            scheduler_available=scheduler_available,
+            active_workers=active_workers_count,
+        )
 
         if resolved_message is not None:
             details_text = resolved_message
@@ -3811,6 +4038,9 @@ class GeneWeaverApp(App):
             total_tasks=total_tasks,
             message=message,
             error_message=error_message,
+            dask_available=self.dask_available,
+            scheduler_available=self.scheduler_available,
+            active_workers=self.active_worker_count,
         )
 
         self._distributed_manually_updated = True
@@ -3920,28 +4150,181 @@ class GeneWeaverApp(App):
             error_message=error_message,
         )
 
+    @staticmethod
+    def _normalize_pipeline_alignment_row(
+        row: dict,
+        target_seq: str | None = None,
+    ) -> dict | None:
+        """Normalize a pipeline alignment or scored-coordinate dict for ResultsPanel."""
+        if not isinstance(row, dict):
+            return None
+        record_id = _first_non_empty_text(
+            row, ("record_id", "seq_id", "sequence_id", "id", "chromosome", "chrom")
+        )
+        start = row.get("start")
+        end = row.get("end")
+        seq = _first_non_empty_text(
+            row,
+            (
+                "matched_sequence",
+                "off_target_sequence",
+                "sequence",
+                "off_target",
+                "aligned_sequence",
+                "site_sequence",
+            ),
+        )
+        mm_count = _extract_mismatch_count(row)
+        if (
+            record_id is None
+            or isinstance(start, bool)
+            or not isinstance(start, int)
+            or isinstance(end, bool)
+            or not isinstance(end, int)
+            or seq is None
+            or mm_count is None
+        ):
+            return None
+        normalized = {
+            "record_id": record_id,
+            "start": start,
+            "end": end,
+            "matched_sequence": seq,
+            "mismatch_count": mm_count,
+        }
+        if isinstance(row.get("mismatch_positions"), (list, tuple)):
+            normalized["mismatch_positions"] = list(row["mismatch_positions"])
+        row_target = _first_non_empty_text(
+            row, ("target_sequence", "target", "guide_sequence", "sgRNA", "query_sequence")
+        )
+        if row_target is not None:
+            normalized["target_sequence"] = row_target
+        elif isinstance(target_seq, str) and target_seq.strip():
+            normalized["target_sequence"] = target_seq.strip()
+        return normalized
+
+    @staticmethod
+    def _prepare_pipeline_scoring_list(
+        scoring_raw: object,
+        alignment_raw: object,
+        target_seq: str | None = None,
+    ) -> list[dict] | None:
+        """Extract and enrich scoring candidate dicts from pipeline outputs."""
+        items: list | tuple | None = None
+        if isinstance(scoring_raw, dict):
+            for key in ("candidates", "results", "scoring_results", "scored_candidates"):
+                nested = scoring_raw.get(key)
+                if isinstance(nested, (list, tuple)):
+                    items = nested
+                    break
+        elif isinstance(scoring_raw, (list, tuple)):
+            items = scoring_raw
+        elif isinstance(alignment_raw, (list, tuple)):
+            scoring_hint_keys = {
+                "severity_score",
+                "cfd_score",
+                "mit_score",
+                "off_target_score",
+                "score",
+                "risk_score",
+                "composite_score",
+                "total_score",
+                "pam_info",
+                "pam_type",
+                "pam_sequence",
+                "severity_classification",
+                "risk_level",
+                "risk_classification",
+                "classification",
+                "risk_category",
+                "off_target_risk",
+                "risk_tier",
+                "risk",
+            }
+            if any(
+                isinstance(item, dict) and (scoring_hint_keys & item.keys())
+                for item in alignment_raw
+            ):
+                items = alignment_raw
+
+        if items is None:
+            return None
+
+        target_clean = (
+            target_seq.strip()
+            if isinstance(target_seq, str) and target_seq.strip()
+            else None
+        )
+        target_keys = (
+            "target_sequence",
+            "target",
+            "guide_sequence",
+            "sgRNA",
+            "query_sequence",
+            "guide",
+            "protospacer",
+        )
+        prepared: list[dict] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            copied = dict(entry)
+            if target_clean is not None and not any(
+                isinstance(copied.get(k), str) and copied[k].strip() for k in target_keys
+            ):
+                copied["target_sequence"] = target_clean
+            prepared.append(copied)
+        return prepared
+
     def update_pipeline_results(self, pipeline_result: dict) -> None:
         """Connect dashboard panels to actual pipeline, distributed, and scoring results.
 
         Handles complete success, empty candidate sets, incomplete/partial results,
-        and distributed task or scoring failures without displaying misleading success states.
+        unavailable workers, and distributed task or scoring failures without
+        displaying misleading success states.
         """
         if not isinstance(pipeline_result, dict):
             raise ValueError(
                 f"update_pipeline_results expects a dict, got {type(pipeline_result).__name__!r}"
             )
 
-        raw_status = pipeline_result.get("status") or pipeline_result.get("state")
+        # Real pipeline output exits demo mode and hides any demo disclaimer banner.
+        self.is_demo_mode = False
+        self.results_panel.set_demo_label_visible(False)
+
+        gpu_diag = pipeline_result.get("gpu_diagnostics")
+        if isinstance(gpu_diag, dict) and _REQUIRED_DIAGNOSTICS_FIELDS.issubset(gpu_diag.keys()):
+            self.update_gpu_diagnostics(gpu_diag)
+
+        bench_res = pipeline_result.get("benchmark_results")
+        if bench_res is None:
+            bench_res = pipeline_result.get("benchmark")
+        if isinstance(bench_res, dict) and _REQUIRED_BENCHMARK_FIELDS.issubset(bench_res.keys()):
+            self.update_benchmark_results(bench_res)
+
+        raw_status = (
+            pipeline_result.get("status")
+            or pipeline_result.get("state")
+            or pipeline_result.get("pipeline_status")
+        )
         raw_status_norm = str(raw_status).strip().lower() if raw_status is not None else ""
         error_msg = pipeline_result.get("error_message") or pipeline_result.get("error")
+        if error_msg is None and pipeline_result.get("errors"):
+            errs = pipeline_result["errors"]
+            if isinstance(errs, (list, tuple)):
+                error_msg = "; ".join(str(e).strip() for e in errs if str(e).strip())
+            else:
+                error_msg = str(errs)
         err_clean = str(error_msg).strip() if error_msg is not None and str(error_msg).strip() else None
-        msg = pipeline_result.get("message")
+        msg = pipeline_result.get("message") or pipeline_result.get("summary_message")
         msg_clean = str(msg).strip() if msg is not None and str(msg).strip() else None
 
-        distributed_payload = (
-            pipeline_result.get("distributed_status")
-            or pipeline_result.get("distributed")
-        )
+        distributed_payload = pipeline_result.get("distributed_status")
+        if distributed_payload is None:
+            distributed_payload = pipeline_result.get("distributed")
+        if distributed_payload is None:
+            distributed_payload = pipeline_result.get("dask_status")
+
         completed_tasks = pipeline_result.get("completed_tasks")
         pending_tasks = pipeline_result.get("pending_tasks")
         running_tasks = pipeline_result.get("running_tasks")
@@ -3950,6 +4333,8 @@ class GeneWeaverApp(App):
 
         dist_raw_state = ""
         dist_msg_clean: str | None = None
+        dist_unavailable = False
+        workers_unavailable = False
         if isinstance(distributed_payload, dict):
             if completed_tasks is None:
                 completed_tasks = distributed_payload.get("completed_tasks")
@@ -3970,19 +4355,46 @@ class GeneWeaverApp(App):
             if dist_msg is not None and str(dist_msg).strip():
                 dist_msg_clean = str(dist_msg).strip()
 
-        scoring_raw = None
-        for key in ("scoring_results", "scored_candidates", "off_target_candidates", "candidates"):
-            if key in pipeline_result and pipeline_result[key] is not None:
-                scoring_raw = pipeline_result[key]
+            dist_unavailable = (
+                dist_raw_state == "unavailable"
+                or distributed_payload.get("dask_available") is False
+                or distributed_payload.get("scheduler_available") is False
+            )
+            workers_val = distributed_payload.get("workers")
+            if distributed_payload.get("scheduler_available") is True:
+                if isinstance(workers_val, (list, tuple, dict)) and len(workers_val) == 0:
+                    workers_unavailable = True
+                elif isinstance(workers_val, int) and not isinstance(workers_val, bool) and workers_val == 0:
+                    workers_unavailable = True
+
+        target_seq = _first_non_empty_text(
+            pipeline_result, ("target_sequence", "guide_sequence", "sgRNA", "query_sequence")
+        )
+
+        alignment_raw = None
+        for akey in ("alignment_results", "alignments", "matches", "hits"):
+            if akey in pipeline_result and pipeline_result[akey] is not None:
+                alignment_raw = pipeline_result[akey]
                 break
 
-        alignment_raw = (
-            pipeline_result.get("alignment_results")
-            or pipeline_result.get("alignments")
-        )
-        target_seq = pipeline_result.get("target_sequence")
+        scoring_raw_input = None
+        for key in (
+            "scoring_results",
+            "scored_candidates",
+            "off_target_candidates",
+            "candidates",
+            "ranked_candidates",
+        ):
+            if key in pipeline_result and pipeline_result[key] is not None:
+                scoring_raw_input = pipeline_result[key]
+                break
 
-        has_scoring_items = isinstance(scoring_raw, (list, tuple)) and len(scoring_raw) > 0
+        scoring_list = self._prepare_pipeline_scoring_list(
+            scoring_raw_input, alignment_raw, target_seq=target_seq
+        )
+
+        has_scoring_items = scoring_list is not None and len(scoring_list) > 0
+        has_alignment_items = isinstance(alignment_raw, (list, tuple)) and len(alignment_raw) > 0
         has_failed_tasks = isinstance(failed_tasks, int) and not isinstance(failed_tasks, bool) and failed_tasks > 0
         has_completed_tasks = isinstance(completed_tasks, int) and not isinstance(completed_tasks, bool) and completed_tasks > 0
         has_incomplete_counts = (
@@ -4007,14 +4419,28 @@ class GeneWeaverApp(App):
             outcome = "running"
         elif has_incomplete_counts or has_pending_tasks:
             outcome = "incomplete"
-        elif raw_status_norm in ("completed", "complete", "success", "succeeded", ""):
+        elif raw_status_norm == "ready":
+            outcome = "ready"
+        elif raw_status_norm in ("not_started", "not started", "idle"):
+            outcome = "not_started"
+        elif raw_status_norm in ("completed", "complete", "success", "succeeded"):
             outcome = "completed"
+        elif dist_unavailable or workers_unavailable:
+            if has_scoring_items or has_completed_tasks or has_alignment_items:
+                outcome = "incomplete"
+            else:
+                outcome = "failed"
         else:
             outcome = "completed"
 
         if outcome == "failed":
             scan_state = "Failed"
-            effective_err = err_clean or msg_clean or dist_msg_clean or "Pipeline execution failed."
+            if workers_unavailable and not err_clean and not msg_clean and not dist_msg_clean:
+                effective_err = "No active Dask workers available; pipeline tasks could not execute."
+            elif dist_unavailable and not err_clean and not msg_clean and not dist_msg_clean:
+                effective_err = "Distributed scheduler or workers unavailable; no pipeline results produced."
+            else:
+                effective_err = err_clean or msg_clean or dist_msg_clean or "Pipeline execution failed."
             dist_state = "Failed"
         elif outcome == "incomplete":
             scan_state = "Incomplete"
@@ -4032,6 +4458,18 @@ class GeneWeaverApp(App):
                     or dist_msg_clean
                     or f"Incomplete results: {completed_tasks}/{total_tasks} task(s) completed."
                 )
+            elif workers_unavailable:
+                effective_err = (
+                    msg_clean
+                    or dist_msg_clean
+                    or "Incomplete results: no active Dask workers remain."
+                )
+            elif dist_unavailable:
+                effective_err = (
+                    msg_clean
+                    or dist_msg_clean
+                    or "Incomplete results: Dask scheduler unavailable."
+                )
             else:
                 effective_err = msg_clean or dist_msg_clean or "Pipeline produced incomplete results."
             dist_state = "Incomplete"
@@ -4039,6 +4477,14 @@ class GeneWeaverApp(App):
             scan_state = "Scanning"
             effective_err = None
             dist_state = "Running"
+        elif outcome == "ready":
+            scan_state = "Ready"
+            effective_err = None
+            dist_state = "Idle"
+        elif outcome == "not_started":
+            scan_state = "Not started"
+            effective_err = None
+            dist_state = "Not started"
         else:
             scan_state = "Completed"
             effective_err = None
@@ -4080,18 +4526,53 @@ class GeneWeaverApp(App):
                 error_message=effective_err,
             )
 
+        normalized_alignments: list[dict] | None = None
         if isinstance(alignment_raw, (list, tuple)):
-            if all(isinstance(r, dict) and _REQUIRED_RESULT_FIELDS.issubset(r.keys()) for r in alignment_raw):
-                self.update_alignment_results(list(alignment_raw), target_sequence=target_seq)
+            normalized_alignments = [
+                norm
+                for r in alignment_raw
+                if (norm := self._normalize_pipeline_alignment_row(r, target_seq=target_seq)) is not None
+            ]
+        elif scoring_list:
+            derived_alignments = [
+                norm
+                for r in scoring_list
+                if (norm := self._normalize_pipeline_alignment_row(r, target_seq=target_seq)) is not None
+            ]
+            if derived_alignments:
+                normalized_alignments = derived_alignments
 
-        if scoring_raw is not None:
+        if normalized_alignments is not None:
+            empty_align_msg = None
+            if not normalized_alignments:
+                if outcome == "failed":
+                    empty_align_msg = f"Alignment failed: {effective_err}"
+                elif outcome == "incomplete":
+                    empty_align_msg = effective_err
+                elif outcome == "completed":
+                    empty_align_msg = "Processing completed with 0 alignment matches found."
+            self.update_alignment_results(
+                normalized_alignments,
+                target_sequence=target_seq,
+                empty_message=empty_align_msg,
+            )
+        elif outcome == "failed" and not has_scoring_items:
+            self.update_alignment_results(
+                [],
+                target_sequence=target_seq,
+                empty_message=f"Alignment failed: {effective_err}",
+            )
+
+        if scoring_list is not None:
             self.update_scoring_results(
-                list(scoring_raw),
+                scoring_list,
                 status=outcome,
                 error_message=effective_err,
                 allow_incomplete=True,
             )
-        elif outcome in ("failed", "incomplete"):
+        elif outcome in ("failed", "incomplete") or (
+            outcome == "completed" and isinstance(alignment_raw, (list, tuple)) and len(alignment_raw) == 0
+        ):
             self.update_scoring_results(
                 [],
                 status=outcome,
@@ -4115,8 +4596,18 @@ class GeneWeaverApp(App):
                 )
 
         progress_val = pipeline_result.get("progress")
-        if progress_val is None and outcome == "completed":
-            progress_val = 100
+        if progress_val is None:
+            progress_val = pipeline_result.get("percent_complete")
+        if progress_val is None:
+            if outcome == "completed":
+                progress_val = 100
+            elif self.distributed_progress is not None:
+                progress_val = self.distributed_progress
+            elif outcome == "failed" or (outcome in ("incomplete", "running") and self.scan_progress == 100):
+                progress_val = 0
+            elif outcome in ("ready", "not_started"):
+                progress_val = 0
+
         if (
             progress_val is not None
             and not isinstance(progress_val, bool)
@@ -4125,18 +4616,46 @@ class GeneWeaverApp(App):
         ):
             self.update_scan_progress(progress_val)
 
-        genome_batch = pipeline_result.get("genome_batch") or pipeline_result.get("genome_file")
+        genome_batch = _first_non_empty_text(
+            pipeline_result, ("genome_batch", "genome_file", "fasta_path", "genome_path")
+        )
         sequences_scanned = pipeline_result.get("sequences_scanned")
+        if sequences_scanned is None:
+            sequences_scanned = pipeline_result.get("total_sequences")
+        if sequences_scanned is None:
+            sequences_scanned = pipeline_result.get("records_scanned")
         targets_identified = pipeline_result.get("targets_identified")
-        if targets_identified is None and scoring_raw is not None:
-            targets_identified = len(self.scoring_results)
+        if targets_identified is None:
+            targets_identified = pipeline_result.get("matches_found")
+        if targets_identified is None:
+            if scoring_list is not None:
+                targets_identified = len(self.scoring_results)
+            elif normalized_alignments is not None:
+                targets_identified = len(normalized_alignments)
+            elif outcome == "failed":
+                targets_identified = 0
+
+        engine_mode = _first_non_empty_text(pipeline_result, ("execution_mode", "engine", "backend"))
+        if engine_mode is not None:
+            mode_norm = engine_mode.lower()
+            if "cpu" in mode_norm:
+                self.project_status_panel.update_cpu_engine(f"Active ({engine_mode})")
 
         status_msg = msg_clean
         if status_msg is None:
             if outcome == "completed":
-                status_msg = f"Completed successfully — {len(self.scoring_results)} candidate(s) processed"
+                if self.scoring_results:
+                    status_msg = f"Completed successfully — {len(self.scoring_results)} candidate(s) processed"
+                elif normalized_alignments:
+                    status_msg = f"Completed successfully — {len(normalized_alignments)} alignment(s) found"
+                else:
+                    status_msg = "Completed — 0 off-target candidates found"
             elif outcome == "running":
                 status_msg = "Pipeline running..."
+            elif outcome == "ready":
+                status_msg = "Ready to start"
+            elif outcome == "not_started":
+                status_msg = "Not started"
             else:
                 status_msg = effective_err
 
@@ -4144,7 +4663,7 @@ class GeneWeaverApp(App):
             status=scan_state,
             message=status_msg,
             error_message=effective_err if effective_err is not None else "",
-            genome_batch=str(genome_batch) if genome_batch is not None else None,
+            genome_batch=genome_batch,
             sequences_scanned=sequences_scanned if isinstance(sequences_scanned, int) and not isinstance(sequences_scanned, bool) else None,
             targets_identified=targets_identified if isinstance(targets_identified, int) and not isinstance(targets_identified, bool) else None,
         )
@@ -4304,6 +4823,9 @@ class GeneWeaverApp(App):
         panel._gpu_time_widget.update(f"[b]GPU Average Time:[/b] {gpu_display}")
         panel._speedup_widget.update(f"[b]GPU Speedup:[/b] {speedup_display}")
         panel._status_widget.update(f"[b]Benchmark Status:[/b] {status_display}")
+
+        if cpu_secs is not None:
+            self.project_status_panel.update_cpu_engine(f"Completed ({cpu_display})")
 
         # Also attempt live DOM updates (no-op when not mounted)
         try:
