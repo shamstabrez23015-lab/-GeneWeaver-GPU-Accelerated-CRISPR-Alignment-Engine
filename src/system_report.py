@@ -165,11 +165,52 @@ def _validate_distributed_results(dist: dict) -> dict:
     }
 
 
+def _validate_performance_metrics(perf: dict) -> dict:
+    """Validate and sanitize pipeline performance monitoring metrics."""
+    if not isinstance(perf, dict):
+        raise ValueError(f"performance_metrics must be a dict, got {type(perf).__name__}.")
+
+    duration_fields = (
+        "pipeline_duration_seconds",
+        "alignment_duration_seconds",
+        "cpu_duration_seconds",
+        "gpu_duration_seconds",
+    )
+    for field in duration_fields:
+        if field in perf and perf[field] is not None:
+            val = perf[field]
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or val < 0:
+                raise ValueError(f"{field} must be a non-negative number, got {val}.")
+
+    count_fields = ("processed_chunks", "total_chunks")
+    for field in count_fields:
+        if field in perf and perf[field] is not None:
+            val = perf[field]
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                raise ValueError(f"{field} must be a non-negative integer, got {val}.")
+
+    return {
+        "execution_mode": perf.get("execution_mode"),
+        "requested_mode": perf.get("requested_mode"),
+        "distributed_mode": perf.get("distributed_mode"),
+        "fallback_occurred": bool(perf.get("fallback_occurred", False)),
+        "fallback_reason": perf.get("fallback_reason"),
+        "pipeline_duration_seconds": perf.get("pipeline_duration_seconds"),
+        "alignment_duration_seconds": perf.get("alignment_duration_seconds"),
+        "cpu_duration_seconds": perf.get("cpu_duration_seconds"),
+        "gpu_duration_seconds": perf.get("gpu_duration_seconds"),
+        "processed_chunks": perf.get("processed_chunks", 0),
+        "total_chunks": perf.get("total_chunks", 0),
+        "task_completion": copy.deepcopy(perf.get("task_completion")),
+    }
+
+
 def generate_system_report(
     benchmark_results: Optional[Dict[str, Any]] = None,
     memory_estimate: Optional[Dict[str, Any]] = None,
     gpu_diagnostics: Optional[Dict[str, Any]] = None,
     distributed_results: Optional[Dict[str, Any]] = None,
+    performance_metrics: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Generate a consolidated system report from benchmark, memory, and GPU diagnostics.
 
@@ -182,6 +223,7 @@ def generate_system_report(
         memory_estimate: Dictionary containing theoretical buffer and chunk memory estimates.
         gpu_diagnostics: Dictionary containing device presence and memory metrics.
         distributed_results: Optional dictionary summarizing Dask distributed task execution.
+        performance_metrics: Optional dictionary containing pipeline execution metrics.
 
     Returns:
         A structured dictionary containing:
@@ -189,6 +231,7 @@ def generate_system_report(
             - memory_estimation_summary (dict or None): Theoretical memory requirements.
             - gpu_diagnostics_summary (dict or None): GPU device status and memory stats.
             - distributed_execution_summary (dict or None): Dask execution & recovery summary.
+            - performance_summary (dict or None): Pipeline execution durations & chunk metrics.
             - overall_system_status (dict): Overall system readiness state and explanation.
 
     Raises:
@@ -198,6 +241,7 @@ def generate_system_report(
     mem_clean = _validate_memory_estimate(memory_estimate) if memory_estimate is not None else None
     gpu_clean = _validate_gpu_diagnostics(gpu_diagnostics) if gpu_diagnostics is not None else None
     dist_clean = _validate_distributed_results(distributed_results) if distributed_results is not None else None
+    perf_clean = _validate_performance_metrics(performance_metrics) if performance_metrics is not None else None
 
     # Determine overall system readiness
     is_ready = True
@@ -258,7 +302,7 @@ def generate_system_report(
     else:
         description = " ".join(reasons)
 
-    return {
+    report: Dict[str, Any] = {
         "benchmark_summary": bench_clean,
         "memory_estimation_summary": mem_clean,
         "gpu_diagnostics_summary": gpu_clean,
@@ -269,3 +313,6 @@ def generate_system_report(
             "description": description,
         },
     }
+    if perf_clean is not None:
+        report["performance_summary"] = perf_clean
+    return report

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Callable, Iterable, Optional
 
 try:
     from src.alignment_report import flatten_alignment_results, summarize_alignment_results
     from src.config import DEFAULT_CHUNK_SIZE, DEFAULT_MAX_MISMATCHES, DaskSchedulerConfig
-    from src.cpu_alignment import validate_dna_sequence
+    from src.cpu_alignment import find_off_targets, validate_dna_sequence
     from src.dask_scheduler import (
         DaskSchedulerManager,
         LocalFuture,
@@ -16,13 +17,14 @@ try:
         shutdown_dask_scheduler,
     )
     from src.distributed_workload import prepare_workload_chunks, process_sequence_chunk
+    from src.gpu_environment import get_gpu_info
     from src.memory_audit import estimate_alignment_memory
     from src.models import AlignmentMatch
     from src.system_report import generate_system_report
 except (ImportError, ModuleNotFoundError):
     from alignment_report import flatten_alignment_results, summarize_alignment_results
     from config import DEFAULT_CHUNK_SIZE, DEFAULT_MAX_MISMATCHES, DaskSchedulerConfig
-    from cpu_alignment import validate_dna_sequence
+    from cpu_alignment import find_off_targets, validate_dna_sequence
     from dask_scheduler import (
         DaskSchedulerManager,
         LocalFuture,
@@ -30,9 +32,26 @@ except (ImportError, ModuleNotFoundError):
         shutdown_dask_scheduler,
     )
     from distributed_workload import prepare_workload_chunks, process_sequence_chunk
+    from gpu_environment import get_gpu_info
     from memory_audit import estimate_alignment_memory
     from models import AlignmentMatch
     from system_report import generate_system_report
+
+try:
+    from src.cuda_alignment import (
+        find_off_targets_gpu as _cuda_find_off_targets_gpu,
+        find_off_targets_gpu_chunked as _cuda_find_off_targets_gpu_chunked,
+        is_cuda_available as _cuda_is_available,
+    )
+except (ImportError, ModuleNotFoundError):
+    _cuda_find_off_targets_gpu = None
+    _cuda_find_off_targets_gpu_chunked = None
+    _cuda_is_available = None
+
+try:
+    from src.cuda_diagnostics import get_cuda_diagnostics as _external_cuda_diagnostics
+except (ImportError, ModuleNotFoundError):
+    _external_cuda_diagnostics = None
 
 logger = logging.getLogger(__name__)
 
@@ -975,6 +994,233 @@ def collect_distributed_alignment_results(
     }
 
 
+def resolve_cuda_chunk_aligner(
+    gpu_aligner: Optional[Callable[..., Any]] = None,
+) -> Optional[Callable[[str, str, int], list[AlignmentMatch]]]:
+    """Return a chunk-compatible CUDA alignment callable if available.
+
+    Prefers an explicitly supplied ``gpu_aligner``, then ``find_off_targets_gpu``
+    or ``find_off_targets_gpu_chunked`` from ``src.cuda_alignment`` when present.
+    """
+    if gpu_aligner is not None:
+        if not callable(gpu_aligner):
+            raise ValueError("gpu_aligner must be callable when provided.")
+        return gpu_aligner
+
+    if _cuda_find_off_targets_gpu is not None:
+        return _cuda_find_off_targets_gpu
+
+    if _cuda_find_off_targets_gpu_chunked is not None:
+        def _chunked_wrapper(genome: str, guide: str, max_mismatches: int) -> list[AlignmentMatch]:
+            return _cuda_find_off_targets_gpu_chunked(genome, guide, max_mismatches)
+
+        return _chunked_wrapper
+
+    return None
+
+
+def select_execution_mode(
+    use_gpu: bool = True,
+    execution_mode: str = "auto",
+    gpu_aligner: Optional[Callable[..., Any]] = None,
+    gpu_diagnostics: Optional[dict[str, Any]] = None,
+    cuda_available_check: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Select CPU or CUDA execution mode with explicit reporting of fallback reasons.
+
+    Never switches silently between CUDA and CPU; always returns ``selected_mode``,
+    ``fallback_occurred``, ``fallback_reason``, and ``reason``.
+    """
+    if not isinstance(use_gpu, bool):
+        raise ValueError(f"use_gpu must be a bool, got {type(use_gpu).__name__}.")
+    if not isinstance(execution_mode, str):
+        raise ValueError(f"execution_mode must be a string, got {type(execution_mode).__name__}.")
+
+    normalized = execution_mode.strip().lower()
+    if normalized == "gpu":
+        normalized = "cuda"
+    if normalized not in ("auto", "cpu", "cuda"):
+        raise ValueError(
+            f"Invalid execution_mode {execution_mode!r}. Expected 'auto', 'cpu', or 'cuda'."
+        )
+
+    if not use_gpu and normalized == "cuda":
+        raise ValueError(
+            "Conflicting configuration: use_gpu=False cannot be combined with execution_mode='cuda'."
+        )
+
+    effective_request = "cpu" if not use_gpu else normalized
+
+    # Query diagnostics safely
+    diag = gpu_diagnostics
+    diag_error: Optional[str] = None
+    if diag is None:
+        try:
+            if _external_cuda_diagnostics is not None:
+                diag = _external_cuda_diagnostics()
+            else:
+                env = get_gpu_info()
+                diag = {
+                    "available": bool(env.get("available", False)),
+                    "device_name": env.get("device_name"),
+                    "free_bytes": None,
+                    "total_bytes": None,
+                    "used_bytes": None,
+                    "message": str(env.get("message", "CUDA diagnostics unavailable.")),
+                }
+        except Exception as err:
+            diag_error = str(err)
+            diag = {
+                "available": False,
+                "device_name": None,
+                "free_bytes": None,
+                "total_bytes": None,
+                "used_bytes": None,
+                "message": f"CUDA initialization check failed: {err}",
+            }
+
+    resolved_aligner = resolve_cuda_chunk_aligner(gpu_aligner)
+
+    if effective_request == "cpu":
+        reason = (
+            "CPU execution mode explicitly requested (GPU disabled)."
+            if not use_gpu
+            else "CPU execution mode explicitly selected."
+        )
+        return {
+            "requested_mode": effective_request,
+            "selected_mode": "cpu",
+            "gpu_available": bool(diag.get("available", False)),
+            "cuda_module_available": resolved_aligner is not None,
+            "fallback_occurred": False,
+            "fallback_reason": None,
+            "reason": reason,
+            "gpu_diagnostics": diag,
+            "gpu_aligner": None,
+        }
+
+    # CUDA requested ("auto" or "cuda")
+    if diag_error is not None:
+        reason = f"CUDA initialization failed ({diag_error}); falling back to CPU execution."
+        return {
+            "requested_mode": effective_request,
+            "selected_mode": "cpu",
+            "gpu_available": False,
+            "cuda_module_available": resolved_aligner is not None,
+            "fallback_occurred": True,
+            "fallback_reason": reason,
+            "reason": reason,
+            "gpu_diagnostics": diag,
+            "gpu_aligner": None,
+        }
+
+    if not bool(diag.get("available", False)):
+        diag_msg = diag.get("message") or "no compatible CUDA device detected"
+        reason = f"CUDA unavailable ({diag_msg}); falling back to CPU execution."
+        return {
+            "requested_mode": effective_request,
+            "selected_mode": "cpu",
+            "gpu_available": False,
+            "cuda_module_available": resolved_aligner is not None,
+            "fallback_occurred": True,
+            "fallback_reason": reason,
+            "reason": reason,
+            "gpu_diagnostics": diag,
+            "gpu_aligner": None,
+        }
+
+    # Check runtime availability callable if supplied or imported
+    runtime_check = cuda_available_check if cuda_available_check is not None else _cuda_is_available
+    if runtime_check is not None:
+        try:
+            runtime_ok = bool(runtime_check())
+        except Exception as err:
+            reason = f"CUDA runtime initialization failed ({err}); falling back to CPU execution."
+            return {
+                "requested_mode": effective_request,
+                "selected_mode": "cpu",
+                "gpu_available": False,
+                "cuda_module_available": resolved_aligner is not None,
+                "fallback_occurred": True,
+                "fallback_reason": reason,
+                "reason": reason,
+                "gpu_diagnostics": diag,
+                "gpu_aligner": None,
+            }
+        if not runtime_ok:
+            reason = "CUDA runtime reported unavailable; falling back to CPU execution."
+            return {
+                "requested_mode": effective_request,
+                "selected_mode": "cpu",
+                "gpu_available": False,
+                "cuda_module_available": resolved_aligner is not None,
+                "fallback_occurred": True,
+                "fallback_reason": reason,
+                "reason": reason,
+                "gpu_diagnostics": diag,
+                "gpu_aligner": None,
+            }
+
+    if resolved_aligner is None:
+        reason = (
+            "CUDA alignment module is unavailable in this environment; "
+            "falling back to CPU execution."
+        )
+        return {
+            "requested_mode": effective_request,
+            "selected_mode": "cpu",
+            "gpu_available": True,
+            "cuda_module_available": False,
+            "fallback_occurred": True,
+            "fallback_reason": reason,
+            "reason": reason,
+            "gpu_diagnostics": diag,
+            "gpu_aligner": None,
+        }
+
+    device_label = diag.get("device_name") or "CUDA GPU"
+    return {
+        "requested_mode": effective_request,
+        "selected_mode": "cuda",
+        "gpu_available": True,
+        "cuda_module_available": True,
+        "fallback_occurred": False,
+        "fallback_reason": None,
+        "reason": f"CUDA execution mode selected on {device_label}.",
+        "gpu_diagnostics": diag,
+        "gpu_aligner": resolved_aligner,
+    }
+
+
+def _build_task_completion_metrics(collected: dict[str, Any]) -> dict[str, Any]:
+    """Derive actual task completion metrics from a distributed collection result."""
+    total_tasks = int(collected.get("total_tasks", 0))
+    completed_tasks = int(collected.get("completed_tasks", 0))
+    recovered_tasks = int(collected.get("recovered_tasks", 0))
+    failed_tasks = int(collected.get("failed_tasks", 0))
+    missing_tasks = int(collected.get("missing_tasks", 0))
+    status = str(collected.get("status", "Completed"))
+    is_complete = bool(collected.get("is_complete", False))
+
+    if total_tasks > 0:
+        completion_rate = float(completed_tasks) / float(total_tasks)
+    elif status in ("Empty", "Completed"):
+        completion_rate = 1.0
+    else:
+        completion_rate = 0.0
+
+    return {
+        "total_tasks": total_tasks,
+        "completed_tasks": completed_tasks,
+        "recovered_tasks": recovered_tasks,
+        "failed_tasks": failed_tasks,
+        "missing_tasks": missing_tasks,
+        "completion_rate": completion_rate,
+        "is_complete": is_complete,
+        "status": status,
+    }
+
+
 def execute_distributed_sequence_alignment(
     sequences_or_records: Iterable[str | dict[str, Any]] | str,
     guide_sequence: str,
@@ -997,6 +1243,8 @@ def execute_distributed_sequence_alignment(
     cleaned_guide = validate_dna_sequence(guide_sequence)
     if not cleaned_guide:
         raise ValueError("Guide sequence cannot be empty.")
+
+    stage_start = time.perf_counter()
 
     effective_config = (
         scheduler.config
@@ -1033,7 +1281,6 @@ def execute_distributed_sequence_alignment(
     active_scheduler = scheduler if scheduler is not None else initialize_dask_scheduler(effective_config)
 
     try:
-        scheduler_status = active_scheduler.get_status()
         submissions = submit_distributed_alignment_tasks(
             scheduler=active_scheduler,
             workload_chunks=workload_chunks,
@@ -1070,11 +1317,18 @@ def execute_distributed_sequence_alignment(
             collected["flattened_matches"] = flatten_alignment_results(collected["records"])
             collected["summary"] = summarize_alignment_results(collected["records"])
 
+        processing_duration = time.perf_counter() - stage_start
         post_status = active_scheduler.get_status()
+        backend_mode = "cuda" if aligner is not None and aligner is not find_off_targets else "cpu"
+
         collected["execution_mode"] = post_status["mode"]
+        collected["alignment_backend"] = backend_mode
         collected["fallback_used"] = post_status["fallback_active"]
         collected["scheduler_status"] = post_status
         collected["chunk_count"] = len(workload_chunks)
+        collected["processed_chunks"] = collected["completed_tasks"]
+        collected["processing_duration_seconds"] = processing_duration
+        collected["task_completion"] = _build_task_completion_metrics(collected)
         collected["load_balance_summary"] = {
             "balanced": balance_workload,
             "per_worker_assigned_tasks": collected["worker_monitoring"]["per_worker_assigned_tasks"],
@@ -1083,6 +1337,134 @@ def execute_distributed_sequence_alignment(
     finally:
         if owns_scheduler:
             shutdown_dask_scheduler(active_scheduler)
+
+
+def execute_distributed_cuda_alignment(
+    sequences_or_records: Iterable[str | dict[str, Any]] | str,
+    guide_sequence: str,
+    max_mismatches: int = DEFAULT_MAX_MISMATCHES,
+    chunk_size: Optional[int] = None,
+    config: Optional[DaskSchedulerConfig | dict[str, Any]] = None,
+    scheduler: Optional[DaskSchedulerManager] = None,
+    gpu_aligner: Optional[Callable[[str, str, int], list[AlignmentMatch]]] = None,
+    gpu_diagnostics: Optional[dict[str, Any]] = None,
+    cuda_available_check: Optional[Callable[[], bool]] = None,
+    use_gpu: bool = True,
+    execution_mode: str = "auto",
+    allow_cpu_fallback: bool = True,
+    max_retries: int = 0,
+    fail_on_error: bool = False,
+    balance_workload: bool = True,
+) -> dict[str, Any]:
+    """Execute distributed Dask alignment with CUDA selection and explicit CPU fallback.
+
+    Selects CUDA when a compatible GPU and aligner are available, processes
+    sequence chunks through the GPU aligner across Dask workers, and falls back
+    to CPU alignment with an explicit reason if CUDA is unavailable or fails.
+    """
+    mode_info = select_execution_mode(
+        use_gpu=use_gpu,
+        execution_mode=execution_mode,
+        gpu_aligner=gpu_aligner,
+        gpu_diagnostics=gpu_diagnostics,
+        cuda_available_check=cuda_available_check,
+    )
+
+    selected_mode = mode_info["selected_mode"]
+    fallback_occurred = mode_info["fallback_occurred"]
+    fallback_reason = mode_info["fallback_reason"]
+
+    if mode_info["requested_mode"] == "cuda" and selected_mode != "cuda" and not allow_cpu_fallback:
+        raise RuntimeError(fallback_reason or "CUDA execution requested but unavailable.")
+
+    if selected_mode == "cuda":
+        active_gpu_aligner = mode_info["gpu_aligner"]
+        try:
+            outcome = execute_distributed_sequence_alignment(
+                sequences_or_records=sequences_or_records,
+                guide_sequence=guide_sequence,
+                max_mismatches=max_mismatches,
+                chunk_size=chunk_size,
+                config=config,
+                scheduler=scheduler,
+                aligner=active_gpu_aligner,
+                fail_on_error=False,
+                max_retries=max_retries,
+                recover_with_cpu=allow_cpu_fallback,
+                balance_workload=balance_workload,
+            )
+
+            # Check if CUDA chunk execution recovered some/all chunks via CPU or failed completely
+            if outcome["status"] == "Failed":
+                first_err = (
+                    outcome["errors"][0]["error"]
+                    if outcome.get("errors")
+                    else "All CUDA distributed tasks failed."
+                )
+                if not allow_cpu_fallback:
+                    if fail_on_error:
+                        raise RuntimeError(first_err)
+                    outcome["alignment_mode"] = "cuda"
+                    outcome["requested_mode"] = mode_info["requested_mode"]
+                    outcome["fallback_occurred"] = False
+                    outcome["fallback_reason"] = None
+                    outcome["mode_selection"] = mode_info
+                    outcome["cpu_duration_seconds"] = None
+                    outcome["gpu_duration_seconds"] = outcome["processing_duration_seconds"]
+                    return outcome
+
+                # Full fallback to CPU distributed alignment with explicit reporting
+                fallback_reason = f"CUDA chunk execution failed ({first_err}); fell back to CPU execution."
+                fallback_occurred = True
+                selected_mode = "cpu"
+            else:
+                # Some chunks might have used CPU recovery during _attempt_task_recovery
+                if outcome.get("recovered_tasks", 0) > 0:
+                    fallback_occurred = True
+                    fallback_reason = (
+                        f"{outcome['recovered_tasks']} chunk(s) failed on CUDA and were "
+                        "recovered using CPU fallback."
+                    )
+                if fail_on_error and outcome.get("partial_failure"):
+                    raise RuntimeError(outcome["message"])
+
+                outcome["alignment_mode"] = "cuda"
+                outcome["requested_mode"] = mode_info["requested_mode"]
+                outcome["fallback_occurred"] = fallback_occurred
+                outcome["fallback_reason"] = fallback_reason
+                outcome["mode_selection"] = mode_info
+                outcome["gpu_duration_seconds"] = outcome["processing_duration_seconds"]
+                outcome["cpu_duration_seconds"] = None
+                return outcome
+        except Exception as err:
+            if not allow_cpu_fallback:
+                raise
+            fallback_reason = f"CUDA distributed execution failed ({err}); fell back to CPU execution."
+            fallback_occurred = True
+            selected_mode = "cpu"
+
+    # CPU mode (requested or fallback)
+    cpu_outcome = execute_distributed_sequence_alignment(
+        sequences_or_records=sequences_or_records,
+        guide_sequence=guide_sequence,
+        max_mismatches=max_mismatches,
+        chunk_size=chunk_size,
+        config=config,
+        scheduler=scheduler,
+        aligner=None,
+        fail_on_error=fail_on_error,
+        max_retries=max_retries,
+        recover_with_cpu=False,
+        balance_workload=balance_workload,
+    )
+    cpu_outcome["alignment_mode"] = "cpu"
+    cpu_outcome["requested_mode"] = mode_info["requested_mode"]
+    cpu_outcome["fallback_occurred"] = fallback_occurred
+    cpu_outcome["fallback_reason"] = fallback_reason
+    cpu_outcome["mode_selection"] = mode_info
+    cpu_outcome["cpu_duration_seconds"] = cpu_outcome["processing_duration_seconds"]
+    cpu_outcome["gpu_duration_seconds"] = None
+    return cpu_outcome
 
 
 def integrate_distributed_results_with_pipeline(

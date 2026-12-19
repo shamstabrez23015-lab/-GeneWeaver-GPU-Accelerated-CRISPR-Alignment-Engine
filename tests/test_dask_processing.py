@@ -723,3 +723,154 @@ def test_pipeline_integration_and_empty_record_preservation():
     assert pipeline_out["alignment_summary"]["total_records"] == 2
     assert pipeline_out["memory_estimate"]["genome_length"] == 8
     assert pipeline_out["system_report"]["distributed_execution_summary"]["is_complete"] is True
+
+
+# ============================================================================
+# Week 4 Day 6 Tests: CUDA + Dask Integration, Mode Selection & Metrics
+# ============================================================================
+
+
+def test_select_execution_mode_cases():
+    """Test execution mode selection across CUDA available, unavailable, init error, and explicit modes."""
+    from src.dask_processing import select_execution_mode
+
+    mock_gpu_fn = lambda genome, guide, max_mm: []
+
+    # 1. Explicit CPU mode
+    cpu_mode = select_execution_mode(
+        use_gpu=False,
+        execution_mode="auto",
+        gpu_aligner=mock_gpu_fn,
+        gpu_diagnostics={"available": True, "device_name": "RTX 4090"},
+    )
+    assert cpu_mode["selected_mode"] == "cpu"
+    assert cpu_mode["fallback_occurred"] is False
+    assert "disabled" in cpu_mode["reason"].lower()
+
+    # 2. CUDA available and aligner ready
+    cuda_mode = select_execution_mode(
+        use_gpu=True,
+        execution_mode="auto",
+        gpu_aligner=mock_gpu_fn,
+        gpu_diagnostics={"available": True, "device_name": "Mock RTX 4090"},
+        cuda_available_check=lambda: True,
+    )
+    assert cuda_mode["selected_mode"] == "cuda"
+    assert cuda_mode["fallback_occurred"] is False
+    assert cuda_mode["fallback_reason"] is None
+    assert "Mock RTX 4090" in cuda_mode["reason"]
+
+    # 3. CUDA unavailable -> CPU fallback with explicit reason
+    unavail_mode = select_execution_mode(
+        use_gpu=True,
+        execution_mode="auto",
+        gpu_aligner=mock_gpu_fn,
+        gpu_diagnostics={"available": False, "message": "No CUDA device detected"},
+    )
+    assert unavail_mode["selected_mode"] == "cpu"
+    assert unavail_mode["fallback_occurred"] is True
+    assert "No CUDA device detected" in unavail_mode["fallback_reason"]
+
+    # 4. CUDA runtime check raises -> CPU fallback with explicit reason
+    def _broken_cuda_check():
+        raise RuntimeError("CUDA driver mismatch")
+
+    err_mode = select_execution_mode(
+        use_gpu=True,
+        execution_mode="cuda",
+        gpu_aligner=mock_gpu_fn,
+        gpu_diagnostics={"available": True, "device_name": "RTX"},
+        cuda_available_check=_broken_cuda_check,
+    )
+    assert err_mode["selected_mode"] == "cpu"
+    assert err_mode["fallback_occurred"] is True
+    assert "CUDA driver mismatch" in err_mode["fallback_reason"]
+
+    # 5. Conflicting or invalid mode rejected
+    with pytest.raises(ValueError):
+        select_execution_mode(use_gpu=False, execution_mode="cuda")
+    with pytest.raises(ValueError):
+        select_execution_mode(use_gpu=True, execution_mode="tpu")
+
+
+def test_execute_distributed_cuda_alignment_mocked_dask_and_fallback():
+    """Test distributed CUDA chunk alignment via Dask and explicit CPU fallback on CUDA failure."""
+    from src.cpu_alignment import find_off_targets
+    from src.dask_processing import execute_distributed_cuda_alignment
+
+    mock_dask = MagicMock(__version__="2025.1.0")
+    mock_dist = MagicMock(__version__="2025.1.0")
+    mock_cluster = MagicMock()
+    mock_client = MagicMock()
+    mock_client.scheduler_info.return_value = {
+        "workers": {"tcp://w1:8001": {"name": "w1", "nthreads": 1}}
+    }
+
+    def _fake_submit(fn, *args, **kwargs):
+        fut = MagicMock(status="finished")
+        fut._result = fn(*args)
+        return fut
+
+    mock_client.submit.side_effect = _fake_submit
+    mock_client.gather.side_effect = lambda futs: [f._result for f in futs]
+    mock_dist.LocalCluster.return_value = mock_cluster
+    mock_dist.Client.return_value = mock_client
+
+    gpu_calls = []
+
+    def mock_gpu_aligner(seq: str, guide: str, max_mm: int):
+        gpu_calls.append(seq)
+        return find_off_targets(seq, guide, max_mm)
+
+    with patch.dict(
+        sys.modules,
+        {"dask": mock_dask, "distributed": mock_dist, "dask.distributed": mock_dist},
+    ):
+        # 1. Successful CUDA chunk alignment on Dask
+        res_cuda = execute_distributed_cuda_alignment(
+            sequences_or_records=[{"record_id": "chr1", "sequence": "ATGCATGCATGC"}],
+            guide_sequence="ATGC",
+            max_mismatches=0,
+            chunk_size=6,
+            gpu_aligner=mock_gpu_aligner,
+            gpu_diagnostics={"available": True, "device_name": "Mock GPU"},
+            cuda_available_check=lambda: True,
+        )
+        assert res_cuda["alignment_mode"] == "cuda"
+        assert res_cuda["fallback_occurred"] is False
+        assert len(gpu_calls) == 2
+        assert res_cuda["processed_chunks"] == 2
+        assert res_cuda["gpu_duration_seconds"] >= 0.0
+        assert res_cuda["cpu_duration_seconds"] is None
+        assert res_cuda["task_completion"]["completion_rate"] == 1.0
+
+        # 2. CUDA chunk runtime error -> explicit fallback to CPU without crashing
+        def _failing_gpu_aligner(seq: str, guide: str, max_mm: int):
+            raise RuntimeError("CUDA out of memory")
+
+        res_fb = execute_distributed_cuda_alignment(
+            sequences_or_records=[{"record_id": "chr1", "sequence": "ATGCATGC"}],
+            guide_sequence="ATGC",
+            max_mismatches=0,
+            chunk_size=4,
+            gpu_aligner=_failing_gpu_aligner,
+            gpu_diagnostics={"available": True, "device_name": "Mock GPU"},
+            cuda_available_check=lambda: True,
+            allow_cpu_fallback=True,
+        )
+        assert res_fb["status"] == "Completed"
+        assert res_fb["fallback_occurred"] is True
+        assert "CPU" in res_fb["fallback_reason"]
+        assert [(m.start, m.end) for m in res_fb["records"][0]["matches"]] == [(0, 4), (4, 8)]
+
+        # 3. Empty sequence handled safely
+        res_empty = execute_distributed_cuda_alignment(
+            sequences_or_records="",
+            guide_sequence="ATGC",
+            gpu_aligner=mock_gpu_aligner,
+            gpu_diagnostics={"available": True, "device_name": "Mock GPU"},
+            cuda_available_check=lambda: True,
+        )
+        assert res_empty["status"] == "Empty"
+        assert res_empty["processed_chunks"] == 0
+        assert res_empty["processing_duration_seconds"] >= 0.0
