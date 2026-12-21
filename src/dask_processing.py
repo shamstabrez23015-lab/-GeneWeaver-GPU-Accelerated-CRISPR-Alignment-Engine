@@ -18,7 +18,7 @@ try:
     )
     from src.distributed_workload import prepare_workload_chunks, process_sequence_chunk
     from src.gpu_environment import get_gpu_info
-    from src.memory_audit import estimate_alignment_memory
+    from src.memory_audit import estimate_alignment_memory, estimate_records_memory
     from src.models import AlignmentMatch
     from src.system_report import generate_system_report
 except (ImportError, ModuleNotFoundError):
@@ -33,7 +33,7 @@ except (ImportError, ModuleNotFoundError):
     )
     from distributed_workload import prepare_workload_chunks, process_sequence_chunk
     from gpu_environment import get_gpu_info
-    from memory_audit import estimate_alignment_memory
+    from memory_audit import estimate_alignment_memory, estimate_records_memory
     from models import AlignmentMatch
     from system_report import generate_system_report
 
@@ -310,44 +310,82 @@ def partition_workload_for_dask(
 def plan_balanced_chunk_distribution(
     workload_chunks: list[dict[str, Any]],
     workers: list[dict[str, Any]],
+    prefer_gpu: bool = False,
 ) -> dict[str, Any]:
-    """Assign sequence chunks across available workers using LPT load balancing.
+    """Assign sequence chunks across eligible workers using LPT load balancing.
 
-    Assigns chunks in descending order of sequence length to the worker with the
-    lowest current normalized load (assigned base pairs divided by thread count),
-    avoiding overloading a single worker with all large chunks while preserving
-    each chunk's ``task_id`` for ordered result reassembly.
-
-    Args:
-        workload_chunks: Partitioned chunk dictionaries.
-        workers: Worker detail dictionaries from ``DaskSchedulerManager.get_worker_details()``.
-
-    Returns:
-        Dictionary containing:
-            - assignments (dict[int, str]): Mapping of chunk list index -> worker address.
-            - worker_loads (dict[str, int]): Total assigned base pairs per worker.
-            - worker_chunk_counts (dict[str, int]): Number of chunks assigned per worker.
+    When ``prefer_gpu=True`` and workers declare explicit GPU resource metadata
+    (``has_gpu`` or ``resources``), only GPU-capable workers are selected so
+    CPU-only workers are not assigned GPU tasks. Does not assume every worker
+    in a cluster has a GPU.
     """
     if not workload_chunks or not workers:
         return {
             "assignments": {},
             "worker_loads": {w["worker"]: 0 for w in workers if isinstance(w, dict) and "worker" in w},
             "worker_chunk_counts": {w["worker"]: 0 for w in workers if isinstance(w, dict) and "worker" in w},
+            "eligible_workers": [],
+            "gpu_workers_available": 0,
+            "cpu_workers_available": 0,
+            "coordination_mode": "empty",
         }
 
-    valid_workers: list[tuple[str, int]] = []
+    normalized_workers: list[tuple[str, int, Optional[bool]]] = []
     for w in workers:
         if isinstance(w, dict) and isinstance(w.get("worker"), str) and w["worker"]:
             raw_threads = w.get("nthreads")
             threads = raw_threads if isinstance(raw_threads, int) and not isinstance(raw_threads, bool) and raw_threads > 0 else 1
-            valid_workers.append((w["worker"], threads))
+            gpu_flag = w.get("has_gpu")
+            if gpu_flag is None and isinstance(w.get("resources"), dict):
+                for key in ("GPU", "gpu", "CUDA", "cuda"):
+                    if key in w["resources"]:
+                        val = w["resources"][key]
+                        if isinstance(val, bool):
+                            gpu_flag = val
+                        elif isinstance(val, (int, float)):
+                            gpu_flag = val > 0
+                        break
+            normalized_workers.append((w["worker"], threads, gpu_flag))
 
-    if not valid_workers:
-        return {"assignments": {}, "worker_loads": {}, "worker_chunk_counts": {}}
+    if not normalized_workers:
+        return {
+            "assignments": {},
+            "worker_loads": {},
+            "worker_chunk_counts": {},
+            "eligible_workers": [],
+            "gpu_workers_available": 0,
+            "cpu_workers_available": 0,
+            "coordination_mode": "none",
+        }
 
-    worker_loads: dict[str, int] = {addr: 0 for addr, _ in valid_workers}
-    worker_chunk_counts: dict[str, int] = {addr: 0 for addr, _ in valid_workers}
-    worker_threads: dict[str, int] = dict(valid_workers)
+    has_explicit_gpu_info = any(flag is not None for _, _, flag in normalized_workers)
+    gpu_pool = [(addr, thr) for addr, thr, flag in normalized_workers if flag is True]
+    cpu_pool = [(addr, thr) for addr, thr, flag in normalized_workers if flag is not True]
+
+    if prefer_gpu and has_explicit_gpu_info:
+        eligible_workers = gpu_pool
+        coordination_mode = "gpu_targeted" if gpu_pool else "no_gpu_workers"
+    elif prefer_gpu:
+        eligible_workers = [(addr, thr) for addr, thr, _ in normalized_workers]
+        coordination_mode = "gpu_unannotated_pool"
+    else:
+        eligible_workers = [(addr, thr) for addr, thr, _ in normalized_workers]
+        coordination_mode = "cpu_balanced"
+
+    if not eligible_workers:
+        return {
+            "assignments": {},
+            "worker_loads": {addr: 0 for addr, _, _ in normalized_workers},
+            "worker_chunk_counts": {addr: 0 for addr, _, _ in normalized_workers},
+            "eligible_workers": [],
+            "gpu_workers_available": len(gpu_pool),
+            "cpu_workers_available": len(cpu_pool),
+            "coordination_mode": coordination_mode,
+        }
+
+    worker_loads: dict[str, int] = {addr: 0 for addr, _ in eligible_workers}
+    worker_chunk_counts: dict[str, int] = {addr: 0 for addr, _ in eligible_workers}
+    worker_threads: dict[str, int] = dict(eligible_workers)
 
     # Sort chunk indices by descending sequence length (Longest Processing Time First)
     indexed_lengths = sorted(
@@ -375,6 +413,10 @@ def plan_balanced_chunk_distribution(
         "assignments": assignments,
         "worker_loads": worker_loads,
         "worker_chunk_counts": worker_chunk_counts,
+        "eligible_workers": [addr for addr, _ in eligible_workers],
+        "gpu_workers_available": len(gpu_pool),
+        "cpu_workers_available": len(cpu_pool),
+        "coordination_mode": coordination_mode,
     }
 
 
@@ -390,6 +432,18 @@ def monitor_distributed_workload(
     return scheduler.get_workload_monitor_snapshot(submitted_tasks)
 
 
+def _build_slim_worker_payload(chunk_task: dict[str, Any]) -> dict[str, Any]:
+    """Strip non-essential metadata to minimize Dask serialization and transfer overhead."""
+    return {
+        "task_id": chunk_task.get("task_id", 0),
+        "record_id": chunk_task.get("record_id", "record_0"),
+        "chunk_id": chunk_task.get("chunk_id", 0),
+        "start": chunk_task["start"],
+        "end": chunk_task.get("end", chunk_task["start"] + len(chunk_task["sequence"])),
+        "sequence": chunk_task["sequence"],
+    }
+
+
 def _submit_chunk_with_optional_worker(
     scheduler: DaskSchedulerManager,
     chunk_task: dict[str, Any],
@@ -397,18 +451,20 @@ def _submit_chunk_with_optional_worker(
     max_mismatches: int,
     aligner: Optional[Callable[[str, str, int], list[AlignmentMatch]]],
     assigned_worker: Optional[str],
+    strict_worker_affinity: bool = False,
 ) -> Any:
-    """Submit one chunk task, passing Dask worker affinity only when supported."""
+    """Submit one slimmed chunk task, passing Dask worker affinity only when supported."""
+    worker_payload = _build_slim_worker_payload(chunk_task)
     if assigned_worker is not None and scheduler.is_active:
         try:
             return scheduler.submit(
                 process_sequence_chunk,
-                chunk_task,
+                worker_payload,
                 cleaned_guide,
                 max_mismatches,
                 aligner,
                 workers=[assigned_worker],
-                allow_other_workers=True,
+                allow_other_workers=not strict_worker_affinity,
             )
         except TypeError:
             # Fallback if a custom/mocked Dask client does not accept worker-placement kwargs
@@ -416,7 +472,7 @@ def _submit_chunk_with_optional_worker(
 
     return scheduler.submit(
         process_sequence_chunk,
-        chunk_task,
+        worker_payload,
         cleaned_guide,
         max_mismatches,
         aligner,
@@ -431,13 +487,14 @@ def submit_distributed_alignment_tasks(
     aligner: Optional[Callable[[str, str, int], list[AlignmentMatch]]] = None,
     fallback_to_cpu_on_error: Optional[bool] = None,
     balance_workload: bool = True,
+    prefer_gpu_workers: bool = False,
 ) -> list[dict[str, Any]]:
-    """Submit partitioned sequence chunks to Dask workers with load balancing and failure handling.
+    """Submit partitioned sequence chunks to Dask workers with GPU/CPU coordination.
 
-    Uses the existing ``DaskSchedulerManager`` and its ``DaskSchedulerConfig``.
-    Performs upfront scheduler health & worker inspection once per batch, balances
-    chunks across available workers, supports local distributed execution, and
-    handles unavailable workers or submission errors safely.
+    Checks scheduler health and worker capabilities once upfront per batch,
+    routes GPU workloads exclusively to GPU-capable workers when annotated
+    (without assuming every worker has a GPU), slims chunk payloads to cut
+    data transfer overhead, and handles unavailable workers or errors safely.
     """
     if not isinstance(scheduler, DaskSchedulerManager):
         raise ValueError(
@@ -479,6 +536,7 @@ def submit_distributed_alignment_tasks(
     # Check scheduler & worker health once for the batch to avoid per-chunk RPC overhead
     unavailable_reason: Optional[str] = None
     workers: list[dict[str, Any]] = []
+    strict_gpu_affinity = False
     if scheduler.is_active:
         health = scheduler.check_health()
         if not health["healthy"]:
@@ -488,14 +546,26 @@ def submit_distributed_alignment_tasks(
         else:
             workers = scheduler.get_worker_details()
 
-    # Plan balanced worker assignments when multiple Dask workers are available
+    # Plan balanced worker assignments (routing GPU tasks only to GPU-capable workers if annotated)
     assignments: dict[int, str] = {}
-    if balance_workload and scheduler.is_active and len(workers) > 1:
-        plan = plan_balanced_chunk_distribution(workload_chunks, workers)
-        assignments = plan["assignments"]
-    elif scheduler.is_active and len(workers) == 1:
-        only_worker = workers[0]["worker"]
-        assignments = {idx: only_worker for idx in range(len(workload_chunks))}
+    if scheduler.is_active and unavailable_reason is None and workers:
+        if prefer_gpu_workers:
+            plan = plan_balanced_chunk_distribution(workload_chunks, workers, prefer_gpu=True)
+            if plan["coordination_mode"] == "no_gpu_workers":
+                unavailable_reason = (
+                    "No GPU-capable Dask workers are available in the cluster."
+                )
+                if use_cpu_fallback:
+                    scheduler.recover_to_cpu_fallback(unavailable_reason)
+            else:
+                assignments = plan["assignments"]
+                strict_gpu_affinity = plan["coordination_mode"] == "gpu_targeted"
+        elif balance_workload and len(workers) > 1:
+            plan = plan_balanced_chunk_distribution(workload_chunks, workers, prefer_gpu=False)
+            assignments = plan["assignments"]
+        elif len(workers) == 1:
+            only_worker = workers[0]["worker"]
+            assignments = {idx: only_worker for idx in range(len(workload_chunks))}
 
     submissions: list[dict[str, Any]] = []
 
@@ -539,6 +609,7 @@ def submit_distributed_alignment_tasks(
                 max_mismatches=max_mismatches,
                 aligner=aligner,
                 assigned_worker=assigned_worker,
+                strict_worker_affinity=strict_gpu_affinity,
             )
             status = "cpu_fallback" if isinstance(future, LocalFuture) else "submitted"
             submissions.append({
@@ -757,6 +828,7 @@ def collect_distributed_alignment_results(
     recovered_tasks = 0
     failed_tasks = 0
     missing_tasks = 0
+    released_chunk_buffers = 0
 
     def _ensure_record(rec_id: str) -> None:
         if rec_id not in grouped:
@@ -844,6 +916,8 @@ def collect_distributed_alignment_results(
                     "status": rec_kind,
                     "error": None,
                 })
+                if task_entry.pop("chunk_task", None) is not None:
+                    released_chunk_buffers += 1
                 continue
             if rec_err:
                 initial_error = f"{initial_error} (recovery failed: {rec_err})"
@@ -869,6 +943,8 @@ def collect_distributed_alignment_results(
                 "status": final_status,
                 "error": None,
             })
+            if task_entry.pop("chunk_task", None) is not None:
+                released_chunk_buffers += 1
         else:
             if is_missing_issue:
                 missing_tasks += 1
@@ -897,6 +973,8 @@ def collect_distributed_alignment_results(
                 "status": chunk_status,
                 "error": initial_error,
             })
+            if task_entry.pop("chunk_task", None) is not None:
+                released_chunk_buffers += 1
 
     if fail_on_error and (failed_tasks > 0 or missing_tasks > 0):
         raise RuntimeError(
@@ -982,6 +1060,7 @@ def collect_distributed_alignment_results(
         "recovered_tasks": recovered_tasks,
         "failed_tasks": failed_tasks,
         "missing_tasks": missing_tasks,
+        "released_chunk_buffers": released_chunk_buffers,
         "errors": errors,
         "partial_failure": partial_failure,
         "is_complete": is_complete,
@@ -1235,6 +1314,7 @@ def execute_distributed_sequence_alignment(
     max_retries: int = 0,
     recover_with_cpu: bool = False,
     balance_workload: bool = True,
+    prefer_gpu_workers: bool = False,
 ) -> dict[str, Any]:
     """Run Dask partitioning, balanced submission, monitoring, and collection end to end."""
     if isinstance(max_mismatches, bool) or not isinstance(max_mismatches, int) or max_mismatches < 0:
@@ -1256,13 +1336,13 @@ def execute_distributed_sequence_alignment(
         )
     )
 
-    # Track any empty-sequence record dictionaries so record order and zero-match entries stay intact
+    # Track any empty-sequence record dictionaries without redundant full-sequence cleaning
     empty_record_ids: list[str] = []
     if not isinstance(sequences_or_records, (str, bytes, dict)) and isinstance(sequences_or_records, Iterable):
         materialized = list(sequences_or_records)
         for item in materialized:
             if isinstance(item, dict) and isinstance(item.get("record_id"), str) and isinstance(item.get("sequence"), str):
-                if not validate_dna_sequence(item["sequence"]):
+                if not item["sequence"].strip():
                     empty_record_ids.append(item["record_id"])
         partition_input: Any = materialized
     else:
@@ -1288,6 +1368,7 @@ def execute_distributed_sequence_alignment(
             max_mismatches=max_mismatches,
             aligner=aligner,
             balance_workload=balance_workload,
+            prefer_gpu_workers=prefer_gpu_workers,
         )
         collected = collect_distributed_alignment_results(
             scheduler=active_scheduler,
@@ -1339,6 +1420,15 @@ def execute_distributed_sequence_alignment(
             shutdown_dask_scheduler(active_scheduler)
 
 
+def _is_gpu_memory_error(error_text: str) -> bool:
+    """Return True if an error message indicates GPU VRAM exhaustion or OOM."""
+    lowered = error_text.lower()
+    return any(
+        marker in lowered
+        for marker in ("out of memory", "oom", "cuda_error_out_of_memory", "memoryerror")
+    )
+
+
 def execute_distributed_cuda_alignment(
     sequences_or_records: Iterable[str | dict[str, Any]] | str,
     guide_sequence: str,
@@ -1355,12 +1445,14 @@ def execute_distributed_cuda_alignment(
     max_retries: int = 0,
     fail_on_error: bool = False,
     balance_workload: bool = True,
+    retry_smaller_chunk_on_oom: bool = True,
 ) -> dict[str, Any]:
-    """Execute distributed Dask alignment with CUDA selection and explicit CPU fallback.
+    """Execute distributed Dask alignment with CUDA worker coordination and CPU fallback.
 
-    Selects CUDA when a compatible GPU and aligner are available, processes
-    sequence chunks through the GPU aligner across Dask workers, and falls back
-    to CPU alignment with an explicit reason if CUDA is unavailable or fails.
+    Selects CUDA when a compatible GPU and aligner are available, routes chunks
+    to GPU-capable Dask workers (without assuming every worker has a GPU),
+    retries with smaller chunks on GPU OOM when possible, and falls back to CPU
+    alignment with an explicit reason if CUDA is unavailable or fails.
     """
     mode_info = select_execution_mode(
         use_gpu=use_gpu,
@@ -1379,12 +1471,17 @@ def execute_distributed_cuda_alignment(
 
     if selected_mode == "cuda":
         active_gpu_aligner = mode_info["gpu_aligner"]
+        effective_chunk = chunk_size if chunk_size is not None else (
+            scheduler.config.chunk_size if scheduler is not None else (
+                config.chunk_size if isinstance(config, DaskSchedulerConfig) else DEFAULT_CHUNK_SIZE
+            )
+        )
         try:
             outcome = execute_distributed_sequence_alignment(
                 sequences_or_records=sequences_or_records,
                 guide_sequence=guide_sequence,
                 max_mismatches=max_mismatches,
-                chunk_size=chunk_size,
+                chunk_size=effective_chunk,
                 config=config,
                 scheduler=scheduler,
                 aligner=active_gpu_aligner,
@@ -1392,7 +1489,36 @@ def execute_distributed_cuda_alignment(
                 max_retries=max_retries,
                 recover_with_cpu=allow_cpu_fallback,
                 balance_workload=balance_workload,
+                prefer_gpu_workers=True,
             )
+
+            # Retry once with halved chunk_size if GPU OOM occurred and smaller chunks are possible
+            if (
+                outcome["status"] == "Failed"
+                and retry_smaller_chunk_on_oom
+                and effective_chunk > 1
+                and any(_is_gpu_memory_error(e.get("error", "")) for e in outcome.get("errors", []))
+            ):
+                reduced_chunk = max(1, effective_chunk // 2)
+                logger.warning(
+                    "GPU memory error encountered at chunk_size=%s; retrying with reduced chunk_size=%s.",
+                    effective_chunk,
+                    reduced_chunk,
+                )
+                outcome = execute_distributed_sequence_alignment(
+                    sequences_or_records=sequences_or_records,
+                    guide_sequence=guide_sequence,
+                    max_mismatches=max_mismatches,
+                    chunk_size=reduced_chunk,
+                    config=config,
+                    scheduler=scheduler,
+                    aligner=active_gpu_aligner,
+                    fail_on_error=False,
+                    max_retries=max_retries,
+                    recover_with_cpu=allow_cpu_fallback,
+                    balance_workload=balance_workload,
+                    prefer_gpu_workers=True,
+                )
 
             # Check if CUDA chunk execution recovered some/all chunks via CPU or failed completely
             if outcome["status"] == "Failed":
@@ -1456,6 +1582,7 @@ def execute_distributed_cuda_alignment(
         max_retries=max_retries,
         recover_with_cpu=False,
         balance_workload=balance_workload,
+        prefer_gpu_workers=False,
     )
     cpu_outcome["alignment_mode"] = "cpu"
     cpu_outcome["requested_mode"] = mode_info["requested_mode"]
@@ -1582,16 +1709,12 @@ def run_distributed_pipeline_stage(
         recover_with_cpu=recover_with_cpu,
     )
 
-    combined_seq = "".join(
-        validate_dna_sequence(r["sequence"])
-        for r in records
-        if isinstance(r, dict) and isinstance(r.get("sequence"), str)
-    )
-    memory_estimate = estimate_alignment_memory(
-        genome_sequence=combined_seq,
+    memory_estimate = estimate_records_memory(
+        records=records,
         guide_sequence=cleaned_guide,
         chunk_size=effective_chunk_size,
         bytes_per_base=1,
+        available_vram_bytes=gpu_diagnostics.get("free_bytes") if isinstance(gpu_diagnostics, dict) else None,
     )
 
     return integrate_distributed_results_with_pipeline(

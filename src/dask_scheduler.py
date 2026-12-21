@@ -276,7 +276,8 @@ class DaskSchedulerManager:
     def get_worker_details(self) -> list[dict[str, Any]]:
         """Retrieve actual metadata for all currently registered Dask workers.
 
-        Queries ``client.scheduler_info()`` without fabricating worker entries.
+        Queries ``client.scheduler_info()`` without fabricating worker entries,
+        including advertised GPU/CUDA resource annotations when present.
         Returns an empty list when inactive, in CPU fallback, or on error.
         """
         if self.client is None:
@@ -294,17 +295,76 @@ class DaskSchedulerManager:
         details: list[dict[str, Any]] = []
         for addr, meta in workers_map.items():
             meta_dict = meta if isinstance(meta, dict) else {}
+            resources = meta_dict.get("resources", {})
+            resources_dict = dict(resources) if isinstance(resources, dict) else {}
+
+            gpu_flag: Optional[bool] = None
+            if "has_gpu" in meta_dict and isinstance(meta_dict["has_gpu"], bool):
+                gpu_flag = meta_dict["has_gpu"]
+            elif "gpu" in meta_dict and isinstance(meta_dict["gpu"], bool):
+                gpu_flag = meta_dict["gpu"]
+            else:
+                for res_key in ("GPU", "gpu", "CUDA", "cuda"):
+                    if res_key in resources_dict:
+                        val = resources_dict[res_key]
+                        if isinstance(val, bool):
+                            gpu_flag = val
+                        elif isinstance(val, (int, float)):
+                            gpu_flag = val > 0
+                        break
+
             details.append({
                 "worker": str(addr),
                 "name": str(meta_dict.get("name", addr)),
                 "nthreads": meta_dict.get("nthreads"),
                 "memory_limit": meta_dict.get("memory_limit"),
                 "status": meta_dict.get("status"),
+                "resources": resources_dict,
+                "has_gpu": gpu_flag,
                 "metrics": dict(meta_dict.get("metrics", {}))
                 if isinstance(meta_dict.get("metrics"), dict)
                 else {},
             })
         return details
+
+    def get_gpu_capable_workers(self) -> dict[str, Any]:
+        """Classify workers by GPU capability without assuming every worker has a GPU.
+
+        Returns:
+            dict with:
+                - explicit_annotations (bool): True if any worker declares GPU/resources metadata.
+                - gpu_workers (list[dict]): Workers eligible for GPU tasks.
+                - cpu_workers (list[dict]): CPU-only workers.
+                - all_workers (list[dict]): Full worker list.
+        """
+        workers = self.get_worker_details()
+        if not workers:
+            return {
+                "explicit_annotations": False,
+                "gpu_workers": [],
+                "cpu_workers": [],
+                "all_workers": [],
+            }
+
+        has_explicit = any(w.get("has_gpu") is not None or bool(w.get("resources")) for w in workers)
+        if not has_explicit:
+            # No worker advertises per-worker resource metadata (e.g., default LocalCluster).
+            # Callers must coordinate GPU usage using host CUDA availability and concurrency limits.
+            return {
+                "explicit_annotations": False,
+                "gpu_workers": [],
+                "cpu_workers": list(workers),
+                "all_workers": workers,
+            }
+
+        gpu_workers = [w for w in workers if w.get("has_gpu") is True]
+        cpu_workers = [w for w in workers if w.get("has_gpu") is not True]
+        return {
+            "explicit_annotations": True,
+            "gpu_workers": gpu_workers,
+            "cpu_workers": cpu_workers,
+            "all_workers": workers,
+        }
 
     def get_workload_monitor_snapshot(
         self, submitted_tasks: Optional[Iterable[dict[str, Any]]] = None
@@ -317,6 +377,11 @@ class DaskSchedulerManager:
         health = self.check_health()
         workers = self.get_worker_details()
         worker_count = len(workers) if self.is_active else 0
+        gpu_classification = self.get_gpu_capable_workers() if self.is_active else {
+            "explicit_annotations": False,
+            "gpu_workers": [],
+            "cpu_workers": [],
+        }
 
         total_tasks = 0
         completed_tasks = 0
@@ -340,12 +405,15 @@ class DaskSchedulerManager:
                 entry_status = entry.get("status")
                 future = entry.get("future")
 
-                if entry_status in ("completed", "recovered_cpu"):
+                if entry_status in ("completed", "recovered_cpu", "cpu_fallback", "cpu_fallback_after_error"):
                     completed_tasks += 1
                     successful_tasks += 1
                     continue
                 if entry_status in ("submission_failed", "failed"):
                     failed_tasks += 1
+                    continue
+                if entry_status == "missing":
+                    missing_tasks += 1
                     continue
                 if future is None:
                     missing_tasks += 1
@@ -388,6 +456,9 @@ class DaskSchedulerManager:
             "scheduler_mode": self.mode,
             "healthy": health["healthy"],
             "workers_available": worker_count,
+            "gpu_workers_available": len(gpu_classification["gpu_workers"]),
+            "cpu_workers_available": len(gpu_classification["cpu_workers"]),
+            "explicit_gpu_resources": gpu_classification["explicit_annotations"],
             "workers": workers,
             "total_tasks": total_tasks,
             "completed_tasks": completed_tasks,

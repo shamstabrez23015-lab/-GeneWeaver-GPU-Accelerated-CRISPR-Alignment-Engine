@@ -25,7 +25,7 @@ try:
     )
     from src.dask_scheduler import DaskSchedulerManager
     from src.gpu_environment import get_gpu_info
-    from src.memory_audit import estimate_alignment_memory
+    from src.memory_audit import estimate_records_memory, recommend_chunk_size_for_vram
     from src.system_report import generate_system_report
 except (ImportError, ModuleNotFoundError):
     from alignment_report import flatten_alignment_results, summarize_alignment_results
@@ -40,7 +40,7 @@ except (ImportError, ModuleNotFoundError):
     )
     from dask_scheduler import DaskSchedulerManager
     from gpu_environment import get_gpu_info
-    from memory_audit import estimate_alignment_memory
+    from memory_audit import estimate_records_memory, recommend_chunk_size_for_vram
     from system_report import generate_system_report
 
 # Optional teammate modules (available after branch integration)
@@ -428,10 +428,34 @@ def run_geneweaver_pipeline(
     if requested_mode == "cuda" and selected_mode != "cuda" and not allow_cpu_fallback:
         raise RuntimeError(fallback_reason or "CUDA execution requested but unavailable.")
 
+    # Compute memory estimate without concatenating full genome sequences
+    available_vram = gpu_diagnostics.get("free_bytes") if isinstance(gpu_diagnostics, dict) else None
+    vram_guidance = recommend_chunk_size_for_vram(
+        guide_length=len(cleaned_guide),
+        requested_chunk_size=chunk_size,
+        available_vram_bytes=available_vram,
+        bytes_per_base=1,
+    )
+    effective_chunk_size = (
+        vram_guidance["recommended_chunk_size"] if selected_mode == "cuda" else chunk_size
+    )
+    memory_estimate = estimate_records_memory(
+        records=records,
+        guide_sequence=cleaned_guide,
+        chunk_size=effective_chunk_size,
+        bytes_per_base=1,
+        available_vram_bytes=available_vram,
+    )
+
     # -------------------------------------------------------------------------
     # 4. Sequence Alignment Execution (Dask Distributed or Sequential, CUDA or CPU)
     # -------------------------------------------------------------------------
     status_parts: list[str] = [mode_selection["reason"]]
+    if selected_mode == "cuda" and vram_guidance["adjusted_for_vram"]:
+        status_parts.append(
+            f"Adjusted GPU chunk_size from {chunk_size} to {effective_chunk_size} to fit VRAM budget."
+        )
+
     distributed_outcome: Optional[dict[str, Any]] = None
     cpu_results: Optional[list[dict[str, Any]]] = None
     gpu_results: Optional[list[dict[str, Any]]] = None
@@ -449,7 +473,7 @@ def run_geneweaver_pipeline(
                 sequences_or_records=records,
                 guide_sequence=cleaned_guide,
                 max_mismatches=max_mismatches,
-                chunk_size=chunk_size,
+                chunk_size=effective_chunk_size,
                 config=dask_config,
                 scheduler=scheduler,
                 gpu_aligner=resolved_gpu_aligner,
@@ -483,7 +507,7 @@ def run_geneweaver_pipeline(
                 sequences_or_records=records,
                 guide_sequence=cleaned_guide,
                 max_mismatches=max_mismatches,
-                chunk_size=chunk_size,
+                chunk_size=effective_chunk_size,
                 config=dask_config,
                 scheduler=scheduler,
                 fail_on_error=fail_on_error,
@@ -503,6 +527,8 @@ def run_geneweaver_pipeline(
         total_chunks = int(distributed_outcome.get("chunk_count", 0))
         task_completion = dict(distributed_outcome.get("task_completion", {}))
         distributed_mode_label = distributed_outcome["execution_mode"]
+        worker_status_snapshot = distributed_outcome.get("worker_monitoring")
+        released_chunk_buffers = int(distributed_outcome.get("released_chunk_buffers", 0))
         status_parts.append(
             f"Distributed alignment ({distributed_outcome['execution_mode']}, {selected_mode}): "
             f"{distributed_outcome['message']}"
@@ -510,11 +536,14 @@ def run_geneweaver_pipeline(
     else:
         planned_chunks = partition_workload_for_dask(
             inputs=records,
-            chunk_size=chunk_size,
+            chunk_size=effective_chunk_size,
             guide_length=len(cleaned_guide),
         )
         total_chunks = len(planned_chunks)
+        del planned_chunks
         distributed_mode_label = "sequential"
+        worker_status_snapshot = None
+        released_chunk_buffers = 0
 
         if selected_mode == "cuda":
             gpu_start = time.perf_counter()
@@ -526,7 +555,7 @@ def run_geneweaver_pipeline(
                             genome_sequence=record["sequence"],
                             guide_sequence=cleaned_guide,
                             max_mismatches=max_mismatches,
-                            chunk_size=chunk_size,
+                            chunk_size=effective_chunk_size,
                         )
                     elif resolved_gpu_aligner is not None:
                         matches = resolved_gpu_aligner(
@@ -588,35 +617,29 @@ def run_geneweaver_pipeline(
     alignment_duration_seconds = time.perf_counter() - alignment_stage_start
 
     # -------------------------------------------------------------------------
-    # 5. Memory Audit Estimation
-    # -------------------------------------------------------------------------
-    combined_sequence = "".join(r["sequence"] for r in records)
-    memory_estimate = estimate_alignment_memory(
-        genome_sequence=combined_sequence,
-        guide_sequence=cleaned_guide,
-        chunk_size=chunk_size,
-        bytes_per_base=1,
-    )
-
-    # -------------------------------------------------------------------------
-    # 6. CPU vs GPU Benchmark Comparison (only when GPU actually executed)
+    # 5. CPU vs GPU Benchmark Comparison (only when GPU actually executed)
     # -------------------------------------------------------------------------
     benchmark_results = None
-    if gpu_execution_succeeded and len(combined_sequence) > 0:
+    if gpu_execution_succeeded and memory_estimate["genome_length"] > 0:
         try:
             def _cpu_bench_fn(genome: str, guide: str, mismatches: int) -> list:
                 return find_off_targets(genome, guide, mismatches)
 
             bench_gpu_fn = (
                 (lambda genome, guide, mismatches: find_off_targets_gpu_chunked(
-                    genome, guide, mismatches, chunk_size=chunk_size
+                    genome, guide, mismatches, chunk_size=effective_chunk_size
                 ))
                 if find_off_targets_gpu_chunked is not None
                 else resolved_gpu_aligner
             )
+            bench_sequence = (
+                records[0]["sequence"]
+                if len(records) == 1
+                else "".join(r["sequence"] for r in records)
+            )
 
             benchmark_results = compare_alignment_performance(
-                genome_sequence=combined_sequence,
+                genome_sequence=bench_sequence,
                 guide_sequence=cleaned_guide,
                 cpu_function=_cpu_bench_fn,
                 gpu_function=bench_gpu_fn,
@@ -638,7 +661,7 @@ def run_geneweaver_pipeline(
         )
 
     # -------------------------------------------------------------------------
-    # 7. Biological Scoring & Off-Target Ranking Integration
+    # 6. Biological Scoring & Off-Target Ranking Integration
     # -------------------------------------------------------------------------
     scoring_results = _run_scoring_integration(
         alignment_results=alignment_results,
@@ -652,7 +675,7 @@ def run_geneweaver_pipeline(
     status_parts.append(scoring_results["message"])
 
     # -------------------------------------------------------------------------
-    # 8. Performance Monitoring & Consolidated System Report
+    # 7. Performance Monitoring & Consolidated System Report
     # -------------------------------------------------------------------------
     pipeline_duration_seconds = time.perf_counter() - pipeline_start
     mode_selection_report = {
@@ -676,8 +699,17 @@ def run_geneweaver_pipeline(
         "cpu_duration_seconds": cpu_duration_seconds,
         "gpu_duration_seconds": gpu_duration_seconds,
         "processed_chunks": processed_chunks,
+        "failed_chunks": task_completion.get("failed_tasks", 0),
         "total_chunks": total_chunks,
         "task_completion": task_completion,
+        "worker_status": worker_status_snapshot,
+        "memory_management": {
+            "effective_chunk_size": effective_chunk_size,
+            "adjusted_for_vram": vram_guidance["adjusted_for_vram"],
+            "vram_budget_bytes": vram_guidance["vram_budget_bytes"],
+            "released_chunk_buffers": released_chunk_buffers,
+            "estimated_peak_device_input_bytes": memory_estimate["estimated_peak_device_input_bytes"],
+        },
     }
 
     system_report = generate_system_report(
