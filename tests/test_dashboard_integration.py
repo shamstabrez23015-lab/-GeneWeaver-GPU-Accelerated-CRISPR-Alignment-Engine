@@ -1289,3 +1289,120 @@ def test_integration_week3_day4_filtering_sorting_summary_and_dask_preserved() -
             assert app.query_one("#scoring-empty-state", Label).display is True
 
     _run(_inner())
+
+
+def test_integration_week4_day6_dna_mismatch_and_candidate_comparison() -> None:
+    """Verify Week 4 Day 6 DNA mismatch visualization, mismatch details, and candidate comparison."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(120, 50)) as pilot:
+            guide = "GAGTCCGAGCAGAAGAAGAATGG"
+            app.update_pipeline_results(
+                {
+                    "status": "completed",
+                    "genome_batch": "hg38_chr2.fa",
+                    "sequences_scanned": 5100,
+                    "guide_sequence": guide,
+                    "distributed_status": {
+                        "dask_available": True,
+                        "scheduler_available": True,
+                        "state": "Completed",
+                        "workers": ["gpu-worker-1", "gpu-worker-2"],
+                        "running_tasks": 0,
+                        "pending_tasks": 0,
+                        "completed_tasks": 10,
+                        "failed_tasks": 0,
+                        "total_tasks": 10,
+                    },
+                    "alignment_results": [
+                        {
+                            "record_id": "ALN-HIT-1",
+                            "start": 21000,
+                            "end": 21023,
+                            "matched_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                            "mismatch_count": 1,
+                        },
+                        {
+                            "record_id": "ALN-HIT-2",
+                            "start": 54000,
+                            "end": 54020,
+                            "matched_sequence": "GAGTCCGAGCAGAAGAAGAA",
+                            "mismatch_count": 0,
+                        },
+                    ],
+                    "scoring_results": [
+                        {
+                            "record_id": "CAND-ON-TARGET",
+                            "off_target_sequence": guide,
+                            "mismatch_count": 0,
+                            "pam_info": "NGG (TGG)",
+                            "severity_score": 0.99,
+                            "risk_level": "High",
+                        },
+                        {
+                            "record_id": "CAND-1MM",
+                            "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                            "mismatch_count": 1,
+                            "pam_info": "NGG (TGG)",
+                            "severity_score": 0.78,
+                            "cfd_score": 0.84,
+                            "risk_level": "High",
+                        },
+                        {
+                            "record_id": "CAND-DIFF-LEN",
+                            "target_sequence": "GAGTCCGAGCAGAAGAAGAA",
+                            "off_target_sequence": "GCGTCCGATCAGAAGAAGAAGGG",
+                            "mismatch_count": 2,
+                            "pam_info": "NGG (GGG)",
+                            "severity_score": 0.25,
+                            "risk_level": "Low",
+                        },
+                    ],
+                }
+            )
+            await pilot.pause()
+
+            # Dask, progress, summary, and filtering remain intact
+            assert app.active_worker_count == 2
+            assert app.query_one("#distributed-progress-bar", ProgressBar).progress == 100
+            assert app.query_one("#alignment-progress", ProgressBar).progress == 100
+            assert "High: 2 | Low: 1" in str(
+                app.query_one("#scoring-summary-risks", Label).render()
+            )
+
+            # ResultsPanel alignment comparison shows guide & target with position ruler & base diffs
+            assert "Guide: GAGTCCGAGCAGAAGAAGAATGG" in str(
+                app.query_one("#status-alignment-results", Label).render()
+            )
+            assert "Guide DNA : GAGTCCGAGCAGAAGAAGAATGG" in str(
+                app.query_one("#alignment-target-line", Label).render()
+            )
+            assert "||||||||^||||||||||||||" in str(
+                app.query_one("#alignment-match-line", Label).render()
+            )
+            assert "#9 G→T" in str(
+                app.query_one("#alignment-mismatch-info", Label).render()
+            )
+
+            # ScoringResultsPanel Candidate Comparison displays guide, match line, target, diffs, scores, and risk
+            ranking_txt = str(app.query_one("#scoring-ranking-list", Label).render())
+            assert "#1 CAND-ON-TARGET" in ranking_txt
+            assert "#2 CAND-1MM" in ranking_txt
+            assert "#3 CAND-DIFF-LEN" in ranking_txt
+            assert "Exact match (0 mismatches)" in ranking_txt
+            assert "#9 G→T" in ranking_txt
+            assert "#2 A→C, #9 G→T" in ranking_txt
+            assert "Length diff: Guide 20 nt vs Target 23 nt" in ranking_txt
+
+            # Filtering to Low risk preserves comparison layout for filtered candidate
+            app.set_candidate_filters(risk_classification="Low")
+            await pilot.pause()
+            assert app.query_one("#scoring-results-table", DataTable).row_count == 1
+            assert "CAND-DIFF-LEN" in str(
+                app.query_one("#scoring-detail-header", Label).render()
+            )
+            assert "Length diff: Guide 20 nt vs Target 23 nt" in str(
+                app.query_one("#scoring-detail-pam-mismatch", Label).render()
+            )
+
+    _run(_inner())

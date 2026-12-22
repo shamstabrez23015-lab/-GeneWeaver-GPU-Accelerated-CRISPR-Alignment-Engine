@@ -23,6 +23,10 @@ from src.dashboard import (
     ProjectStatusPanel,
     ResultsPanel,
     ScoringResultsPanel,
+    _analyze_sequence_alignment,
+    _build_alignment_match_line,
+    _build_position_ruler,
+    _format_highlighted_sequence,
     compute_candidate_summary,
     detect_dask_availability,
     filter_scoring_results,
@@ -4152,3 +4156,338 @@ def test_all_week3_day4_widget_ids_unique() -> None:
         "mismatches_asc",
         "mismatches_desc",
     }
+
+
+# =============================================================================
+# Week 4 Day 6 Tests: DNA Mismatch Visualization, Mismatch Details & Comparison
+# =============================================================================
+
+
+def test_dna_mismatch_visualization_matching_and_mismatching_highlights() -> None:
+    """Verify matching and mismatching positions are highlighted in both guide and target."""
+    from textual.content import Content
+
+    guide = "GAGTCCGAGCAGAAGAAGAATGG"
+    target = "GCGTCCGATCAGAAGAAGAAGGG"  # diffs at 1 (A->C), 8 (G->T), 20 (T->G)
+
+    analysis = _analyze_sequence_alignment(guide, target)
+    assert analysis["mismatch_indices"] == [1, 8, 20]
+    assert analysis["match_indices"] == set(range(len(guide))) - {1, 8, 20}
+    assert analysis["base_diffs"] == [(1, "A", "C"), (8, "G", "T"), (20, "T", "G")]
+
+    styled_guide = _format_highlighted_sequence(
+        guide,
+        analysis["guide_mismatch_set"],
+        match_indices=analysis["match_indices"],
+        overlap_len=analysis["overlap_len"],
+    )
+    styled_target = _format_highlighted_sequence(
+        target,
+        analysis["target_mismatch_set"],
+        match_indices=analysis["match_indices"],
+        overlap_len=analysis["overlap_len"],
+    )
+    assert str(styled_guide) == guide
+    assert str(styled_target) == target
+    assert any(span.style == "green" for span in styled_guide.spans)
+    assert any("bright_red" in str(span.style) for span in styled_guide.spans)
+    assert any(span.style == "green" for span in styled_target.spans)
+    assert any("bright_red" in str(span.style) for span in styled_target.spans)
+
+    match_line = _build_alignment_match_line(target, set(analysis["mismatch_indices"]), target=guide)
+    assert str(match_line) == "|^||||||^|||||||||||^||"
+    assert any(span.style == "green" for span in match_line.spans)
+    assert any("bright_red" in str(span.style) for span in match_line.spans)
+
+    ruler = _build_position_ruler(len(guide))
+    assert len(str(ruler)) == len(guide)
+    assert str(ruler).startswith("1")
+    assert "5" in str(ruler)
+    assert "10" in str(ruler)
+    assert "20" in str(ruler)
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(115, 45)) as pilot:
+            app.update_scoring_results(
+                [
+                    {
+                        "record_id": "HL-1",
+                        "target_sequence": guide,
+                        "off_target_sequence": target,
+                        "mismatch_count": 3,
+                        "pam_info": "NGG (GGG)",
+                        "severity_score": 0.42,
+                    }
+                ]
+            )
+            table = app.query_one("#scoring-results-table", DataTable)
+            row_key = list(table.rows.keys())[0]
+            col_keys = list(table.columns.keys())
+            guide_cell = table.get_cell(row_key, col_keys[0])
+            target_cell = table.get_cell(row_key, col_keys[1])
+            assert isinstance(guide_cell, Content)
+            assert isinstance(target_cell, Content)
+            assert str(guide_cell) == guide
+            assert str(target_cell) == target
+            assert any(s.style == "green" for s in guide_cell.spans)
+            assert any("bright_red" in str(s.style) for s in guide_cell.spans)
+            assert any(s.style == "green" for s in target_cell.spans)
+            assert any("bright_red" in str(s.style) for s in target_cell.spans)
+
+    _run(_inner())
+
+
+def test_mismatch_position_details_and_base_diffs() -> None:
+    """Verify mismatch count, 0/1-based positions, and base differences render for each candidate."""
+    guide = "GAGTCCGAGCAGAAGAAGAATGG"
+    candidates = [
+        {
+            "record_id": "CAND-EXACT",
+            "target_sequence": guide,
+            "off_target_sequence": guide,
+            "mismatch_count": 0,
+            "pam_info": "NGG (TGG)",
+            "severity_score": 0.98,
+            "risk_level": "High",
+        },
+        {
+            "record_id": "CAND-DIFFS",
+            "target_sequence": guide,
+            "off_target_sequence": "GAGTCCGATCAGAAGAAGAAGGG",  # derived: 8 (G->T), 20 (T->G)
+            "mismatch_count": 2,
+            # mismatch_positions intentionally omitted to verify derivation from guide vs target
+            "pam_info": "NGG (GGG)",
+            "severity_score": 0.55,
+            "risk_level": "Moderate",
+        },
+    ]
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(115, 48)) as pilot:
+            app.update_scoring_results(candidates)
+
+            ranking_txt = str(app.query_one("#scoring-ranking-list", Label).render())
+            # Both candidates display guide and target alongside mismatch details
+            assert "#1 CAND-EXACT" in ranking_txt
+            assert "#2 CAND-DIFFS" in ranking_txt
+            assert "Guide DNA : GAGTCCGAGCAGAAGAAGAATGG" in ranking_txt
+            assert "Target DNA: GAGTCCGATCAGAAGAAGAAGGG" in ranking_txt
+            assert "|||||||||||||||||||||||" in ranking_txt
+            assert "||||||||^|||||||||||^||" in ranking_txt
+            assert "Exact match (0 mismatches)" in ranking_txt
+            assert "pos: [8, 20] | 1-based: [9, 21]" in ranking_txt
+            assert "#9 G→T, #21 T→G" in ranking_txt
+            assert "Risk: High" in ranking_txt
+            assert "Risk: Moderate" in ranking_txt
+
+            # Navigate to second row and inspect detail box
+            table = app.query_one("#scoring-results-table", DataTable)
+            table.focus()
+            await pilot.press("down")
+            await pilot.pause()
+
+            assert "Guide DNA : GAGTCCGAGCAGAAGAAGAATGG" in str(
+                app.query_one("#scoring-detail-target", Label).render()
+            )
+            assert "||||||||^|||||||||||^||" in str(
+                app.query_one("#scoring-detail-alignment", Label).render()
+            )
+            assert "Target DNA: GAGTCCGATCAGAAGAAGAAGGG" in str(
+                app.query_one("#scoring-detail-offtarget", Label).render()
+            )
+            pam_mm_txt = str(app.query_one("#scoring-detail-pam-mismatch", Label).render())
+            assert "Mismatches: 2" in pam_mm_txt
+            assert "[8, 20]" in pam_mm_txt
+            assert "1-based: [9, 21]" in pam_mm_txt
+            assert "#9 G→T, #21 T→G" in pam_mm_txt
+            assert "Risk: Moderate" in str(
+                app.query_one("#scoring-detail-scores", Label).render()
+            )
+
+            # ResultsPanel detail view also shows ruler, guide/target, and base diffs
+            app.update_alignment_results(
+                [
+                    {
+                        "record_id": "ALN-1",
+                        "start": 10,
+                        "end": 33,
+                        "matched_sequence": "GAGTCCGATCAGAAGAAGAAGGG",
+                        "mismatch_count": 2,
+                    }
+                ],
+                target_sequence=guide,
+            )
+            assert "Guide: GAGTCCGAGCAGAAGAAGAATGG" in str(
+                app.query_one("#status-alignment-results", Label).render()
+            )
+            assert "1···5···10" in str(
+                app.query_one("#alignment-ruler-line", Label).render()
+            )
+            assert "Guide DNA : GAGTCCGAGCAGAAGAAGAATGG" in str(
+                app.query_one("#alignment-target-line", Label).render()
+            )
+            assert "||||||||^|||||||||||^||" in str(
+                app.query_one("#alignment-match-line", Label).render()
+            )
+            mm_info = str(app.query_one("#alignment-mismatch-info", Label).render())
+            assert "pos: [8, 20]" in mm_info
+            assert "#9 G→T, #21 T→G" in mm_info
+
+    _run(_inner())
+
+
+def test_different_sequence_lengths_handled_safely() -> None:
+    """Verify sequences of different lengths compare overlapping prefix and flag overhang safely."""
+    # Case 1: 20-nt guide vs 23-nt target+PAM without explicit mismatch_positions
+    guide_short = "GAGTCCGAGCAGAAGAAGAA"
+    target_long = "GAGTCCGATCAGAAGAAGAATGG"
+    analysis_1 = _analyze_sequence_alignment(guide_short, target_long)
+    assert analysis_1["overlap_len"] == 20
+    assert analysis_1["length_differs"] is True
+    assert analysis_1["mismatch_indices"] == [8]
+    assert analysis_1["base_diffs"] == [(8, "G", "T")]
+
+    match_line_1 = _build_alignment_match_line(
+        target_long, set(analysis_1["mismatch_indices"]), target=guide_short
+    )
+    assert str(match_line_1) == "||||||||^|||||||||||???"
+
+    # Case 2: 23-nt guide vs 18-nt truncated target with explicit out-of-range position for target
+    guide_long = "GAGTCCGAGCAGAAGAAGAATGG"
+    target_short = "GAGTCCGATCAGAAGAAG"
+    analysis_2 = _analyze_sequence_alignment(
+        guide_long, target_short, mismatch_positions=[8, 20]
+    )
+    assert analysis_2["guide_mismatch_set"] == {8, 20}
+    assert analysis_2["target_mismatch_set"] == {8}
+    assert analysis_2["length_differs"] is True
+
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(115, 48)) as pilot:
+            app.update_scoring_results(
+                [
+                    {
+                        "record_id": "LEN-SHORT-GUIDE",
+                        "target_sequence": guide_short,
+                        "off_target_sequence": target_long,
+                        "mismatch_count": 1,
+                        "pam_info": "NGG (TGG)",
+                        "severity_score": 0.61,
+                    },
+                    {
+                        "record_id": "LEN-SHORT-TARGET",
+                        "target_sequence": guide_long,
+                        "off_target_sequence": target_short,
+                        "mismatch_count": 2,
+                        "mismatch_positions": [8, 20],
+                        "pam_info": "Unavailable",
+                        "severity_score": 0.30,
+                    },
+                ]
+            )
+            ranking_txt = str(app.query_one("#scoring-ranking-list", Label).render())
+            assert "||||||||^|||||||||||???" in ranking_txt
+            assert "Length diff: Guide 20 nt vs Target 23 nt" in ranking_txt
+            assert "||||||||^|||||||||?????" in ranking_txt
+            assert "Length diff: Guide 23 nt vs Target 18 nt" in ranking_txt
+
+            pam_mm_txt = str(app.query_one("#scoring-detail-pam-mismatch", Label).render())
+            assert "#9 G→T" in pam_mm_txt
+            assert "Length diff: Guide 20 nt vs Target 23 nt (3 unaligned nt)" in pam_mm_txt
+
+    _run(_inner())
+
+
+def test_missing_sequence_and_alignment_data_safely() -> None:
+    """Verify missing guide, target, or mismatch data renders safely without fabricating info."""
+    async def _inner():
+        app = GeneWeaverApp()
+        async with app.run_test(size=(115, 48)) as pilot:
+            app.update_scoring_results(
+                [
+                    {
+                        "record_id": "NO-GUIDE",
+                        "target_sequence": None,
+                        "off_target_sequence": "GAGTCCGATCAGAAGAAGAATGG",
+                        "mismatch_count": 1,
+                        "mismatch_positions": [8],
+                        "severity_score": 0.50,
+                    },
+                    {
+                        "record_id": "NO-TARGET",
+                        "target_sequence": "GAGTCCGAGCAGAAGAAGAATGG",
+                        "off_target_sequence": None,
+                        "mismatch_count": None,
+                        "mismatch_positions": [8],
+                        "severity_score": 0.40,
+                    },
+                    {
+                        "record_id": "NO-SEQS",
+                        "severity_score": None,
+                    },
+                ],
+                allow_incomplete=True,
+            )
+            ranking_txt = str(app.query_one("#scoring-ranking-list", Label).render())
+            assert "Guide DNA : Not provided" in ranking_txt
+            assert "Target DNA: Not available" in ranking_txt
+            assert "········^··············" in ranking_txt
+            assert "Position details unavailable" in ranking_txt
+
+            # ResultsPanel also handles None/empty matched_sequence safely
+            app.update_alignment_results(
+                [
+                    {
+                        "record_id": "ALN-MISSING",
+                        "start": 0,
+                        "end": 0,
+                        "matched_sequence": None,
+                        "mismatch_count": None,
+                    }
+                ]
+            )
+            assert "Target DNA: Not available" in str(
+                app.query_one("#alignment-offtarget-line", Label).render()
+            )
+            assert "Mismatches: Not available" in str(
+                app.query_one("#alignment-mismatch-info", Label).render()
+            )
+
+    _run(_inner())
+
+
+def test_all_week4_day6_widget_ids_unique() -> None:
+    """Verify zero widget ID collisions including Week 4 Day 6 alignment ruler widgets."""
+    app = GeneWeaverApp()
+    all_ids: list[str] = []
+
+    def collect_ids(widget) -> None:
+        if getattr(widget, "id", None):
+            all_ids.append(widget.id)
+        for child in getattr(widget, "_pending_children", []):
+            collect_ids(child)
+        if isinstance(
+            widget,
+            (
+                ProjectStatusPanel,
+                GpuStatusPanel,
+                GpuMemoryPanel,
+                DistributedStatusPanel,
+                ProcessingInfoPanel,
+                ResultsPanel,
+                ScoringResultsPanel,
+                BenchmarkResultsPanel,
+            ),
+        ):
+            for composed_child in widget.compose():
+                collect_ids(composed_child)
+
+    for top_w in app.compose():
+        collect_ids(top_w)
+
+    assert len(all_ids) == len(set(all_ids)), f"Duplicate widget IDs detected: {all_ids}"
+    assert "alignment-ruler-line" in all_ids
+    assert "scoring-detail-ruler" in all_ids

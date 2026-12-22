@@ -535,22 +535,109 @@ def _resolve_distributed_progress(
     return None
 
 
+def _clean_sequence_text(value: object) -> str | None:
+    """Return stripped non-empty DNA sequence text or None if unavailable."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
 def _resolve_mismatch_indices(
     sequence: str,
     mismatch_positions: list[int] | tuple[int, ...] | None = None,
     target_sequence: str | None = None,
 ) -> list[int]:
-    """Return sorted unique 0-based mismatch indices within bounds of ``sequence``."""
+    """Return sorted unique 0-based mismatch indices within bounds of ``sequence``.
+
+    Handles sequences of different lengths safely by comparing over the overlapping
+    prefix when explicit ``mismatch_positions`` are not supplied.
+    """
     indices: set[int] = set()
     if mismatch_positions is not None:
         for pos in mismatch_positions:
             if isinstance(pos, int) and not isinstance(pos, bool) and 0 <= pos < len(sequence):
                 indices.add(pos)
-    elif target_sequence is not None and len(target_sequence) == len(sequence):
+    elif target_sequence is not None:
         for idx, (t_base, m_base) in enumerate(zip(target_sequence, sequence)):
             if t_base.upper() != m_base.upper():
                 indices.add(idx)
     return sorted(indices)
+
+
+def _analyze_sequence_alignment(
+    guide_sequence: object,
+    target_sequence: object,
+    mismatch_positions: list[int] | tuple[int, ...] | None = None,
+) -> dict:
+    """Analyze guide vs target/off-target sequences without fabricating missing data.
+
+    Returns a dictionary with cleaned sequences, overlap length, length-difference flag,
+    sorted mismatch indices, verified match indices, per-sequence mismatch sets, and
+    base substitution tuples ``(0_based_idx, guide_base, target_base)``.
+    """
+    guide_seq = _clean_sequence_text(guide_sequence)
+    target_seq = _clean_sequence_text(target_sequence)
+    has_both = guide_seq is not None and target_seq is not None
+    overlap_len = min(len(guide_seq), len(target_seq)) if has_both else 0
+    max_len = max(len(guide_seq or ""), len(target_seq or ""))
+    length_differs = has_both and len(guide_seq) != len(target_seq)
+
+    if isinstance(mismatch_positions, (list, tuple)):
+        valid_positions = {
+            pos
+            for pos in mismatch_positions
+            if isinstance(pos, int)
+            and not isinstance(pos, bool)
+            and pos >= 0
+            and (max_len == 0 or pos < max_len)
+        }
+        mismatch_indices = sorted(valid_positions)
+    elif has_both:
+        mismatch_indices = [
+            idx
+            for idx in range(overlap_len)
+            if guide_seq[idx].upper() != target_seq[idx].upper()
+        ]
+    else:
+        mismatch_indices = []
+
+    mismatch_set = set(mismatch_indices)
+    match_indices = (
+        {idx for idx in range(overlap_len) if idx not in mismatch_set}
+        if has_both
+        else set()
+    )
+    guide_mismatch_set = (
+        {idx for idx in mismatch_indices if idx < len(guide_seq)}
+        if guide_seq is not None
+        else set()
+    )
+    target_mismatch_set = (
+        {idx for idx in mismatch_indices if idx < len(target_seq)}
+        if target_seq is not None
+        else set()
+    )
+
+    base_diffs: list[tuple[int, str | None, str | None]] = []
+    for idx in mismatch_indices:
+        g_base = guide_seq[idx] if guide_seq is not None and idx < len(guide_seq) else None
+        t_base = target_seq[idx] if target_seq is not None and idx < len(target_seq) else None
+        base_diffs.append((idx, g_base, t_base))
+
+    return {
+        "guide_seq": guide_seq,
+        "target_seq": target_seq,
+        "has_both": has_both,
+        "overlap_len": overlap_len,
+        "max_len": max_len,
+        "length_differs": length_differs,
+        "mismatch_indices": mismatch_indices,
+        "match_indices": match_indices,
+        "guide_mismatch_set": guide_mismatch_set,
+        "target_mismatch_set": target_mismatch_set,
+        "base_diffs": base_diffs,
+    }
 
 
 def _has_active_app(widget: object) -> bool:
@@ -562,30 +649,208 @@ def _has_active_app(widget: object) -> bool:
         return False
 
 
-def _format_highlighted_sequence(sequence: str, mismatch_indices: set[int]) -> Content:
-    """Build a Textual Content representation highlighting mismatch positions in a sequence."""
+def _format_highlighted_sequence(
+    sequence: str,
+    mismatch_indices: set[int],
+    *,
+    match_indices: set[int] | None = None,
+    overlap_len: int | None = None,
+) -> Content:
+    """Build a Textual Content representation highlighting matching and mismatching bases.
+
+    Preserves exact plain-text sequence string while applying green styling to verified
+    matches, yellow styling to unaligned overhang positions (when lengths differ), and
+    bold bright-red underline styling to mismatching positions.
+    """
     content = Content(sequence)
+    seq_len = len(sequence)
+    if match_indices:
+        for idx in sorted(match_indices):
+            if 0 <= idx < seq_len and idx not in mismatch_indices:
+                content = content.stylize("green", idx, idx + 1)
+    if overlap_len is not None and overlap_len < seq_len:
+        content = content.stylize("yellow", overlap_len, seq_len)
     for idx in sorted(mismatch_indices):
-        if 0 <= idx < len(sequence):
+        if 0 <= idx < seq_len:
             content = content.stylize("bold bright_red underline", idx, idx + 1)
     return content
 
 
+def _build_position_ruler(length: int) -> Content:
+    """Build a character-aligned 1-based nucleotide position ruler for terminal display."""
+    if length <= 0:
+        return Content.styled("--", "dim")
+    chars = ["·"] * length
+    chars[0] = "1"
+    for pos in range(5, length + 1, 5):
+        label = str(pos)
+        start = pos - len(label)
+        if start > 0 and chars[start - 1] == "·" and all(c == "·" for c in chars[start:pos]):
+            for offset, ch in enumerate(label):
+                chars[start + offset] = ch
+    return Content.styled("".join(chars), "dim")
+
+
 def _build_alignment_match_line(
-    offtarget: str,
+    offtarget: str | None,
     mismatch_indices: set[int],
     target: str | None = None,
 ) -> Content:
-    """Build a character-aligned match/mismatch indicator line for terminal display."""
-    match_char = "|" if target is not None else "·"
-    match_style = "green" if target is not None else "dim"
-    parts: list[tuple[str, str]] = []
-    for idx in range(len(offtarget)):
-        if idx in mismatch_indices:
-            parts.append(("^", "bold bright_red"))
-        else:
-            parts.append((match_char, match_style))
-    return Content.assemble(*parts) if parts else Content("")
+    """Build a character-aligned match/mismatch indicator line for terminal display.
+
+    Uses ``|`` (green) for verified matches, ``^`` (bold bright red) for mismatches,
+    ``?`` (bold yellow) for unaligned positions when lengths differ, and ``·`` (dim)
+    when the guide sequence is unavailable.
+    """
+    if target is not None and offtarget is not None:
+        overlap = min(len(target), len(offtarget))
+        max_len = max(len(target), len(offtarget))
+        parts: list[tuple[str, str]] = []
+        for idx in range(max_len):
+            if idx >= overlap:
+                parts.append(("?", "bold yellow"))
+            elif idx in mismatch_indices:
+                parts.append(("^", "bold bright_red"))
+            else:
+                parts.append(("|", "green"))
+        return Content.assemble(*parts) if parts else Content("")
+
+    if offtarget is not None:
+        parts = []
+        for idx in range(len(offtarget)):
+            if idx in mismatch_indices:
+                parts.append(("^", "bold bright_red"))
+            else:
+                parts.append(("·", "dim"))
+        return Content.assemble(*parts) if parts else Content("")
+
+    return Content.styled("--", "dim")
+
+
+def _format_base_diff_tokens(analysis: dict) -> list[str]:
+    """Format readable per-position base difference tokens from an alignment analysis."""
+    tokens: list[str] = []
+    for idx, g_base, t_base in analysis["base_diffs"]:
+        pos_1 = idx + 1
+        if g_base is not None and t_base is not None:
+            tokens.append(f"#{pos_1} {g_base}→{t_base}")
+        elif t_base is not None:
+            tokens.append(f"#{pos_1} Target:{t_base}")
+        elif g_base is not None:
+            tokens.append(f"#{pos_1} Guide:{g_base}")
+    return tokens
+
+
+def _format_mismatch_detail_text(mismatch_count: int | None, analysis: dict) -> str:
+    """Format readable mismatch count, positions, base changes, and length difference."""
+    mismatch_indices = analysis["mismatch_indices"]
+    diff_tokens = _format_base_diff_tokens(analysis)
+    diff_suffix = f" | Diffs: {', '.join(diff_tokens)}" if diff_tokens else ""
+
+    if mismatch_count is None:
+        base_text = "Mismatches: Not available"
+        if mismatch_indices:
+            pos_0 = ", ".join(str(p) for p in mismatch_indices)
+            pos_1 = ", ".join(str(p + 1) for p in mismatch_indices)
+            base_text += f" (pos: [{pos_0}]) | 1-based: [{pos_1}]{diff_suffix}"
+    elif mismatch_indices:
+        pos_0 = ", ".join(str(p) for p in mismatch_indices)
+        pos_1 = ", ".join(str(p + 1) for p in mismatch_indices)
+        base_text = f"Mismatches: {mismatch_count} (pos: [{pos_0}] | 1-based: [{pos_1}]{diff_suffix})"
+    elif mismatch_count == 0:
+        base_text = "Mismatches: 0 (Exact match)"
+    else:
+        base_text = f"Mismatches: {mismatch_count} (positions not provided)"
+
+    if analysis["length_differs"]:
+        g_len = len(analysis["guide_seq"])
+        t_len = len(analysis["target_seq"])
+        unaligned = abs(g_len - t_len)
+        base_text += (
+            f" | Length diff: Guide {g_len} nt vs Target {t_len} nt "
+            f"({unaligned} unaligned nt)"
+        )
+    return base_text
+
+
+def _build_sequence_comparison_lines(
+    guide_sequence: object,
+    target_sequence: object,
+    mismatch_positions: list[int] | tuple[int, ...] | None = None,
+    *,
+    prefix_indent: str = "",
+) -> tuple[Content, Content, Content, Content, dict]:
+    """Build aligned (ruler, guide, match, target) Content lines and alignment analysis."""
+    analysis = _analyze_sequence_alignment(
+        guide_sequence,
+        target_sequence,
+        mismatch_positions=mismatch_positions,
+    )
+    guide_seq = analysis["guide_seq"]
+    target_seq = analysis["target_seq"]
+    has_both = analysis["has_both"]
+    overlap_len = analysis["overlap_len"] if has_both else None
+    match_indices = analysis["match_indices"] if has_both else None
+
+    ruler_line = Content.assemble(
+        (f"{prefix_indent}Position  : ", "bold dim"),
+        _build_position_ruler(analysis["max_len"]),
+    )
+
+    if guide_seq is not None:
+        guide_line = Content.assemble(
+            (f"{prefix_indent}Guide DNA : ", "bold cyan"),
+            _format_highlighted_sequence(
+                guide_seq,
+                analysis["guide_mismatch_set"],
+                match_indices=match_indices,
+                overlap_len=overlap_len,
+            ),
+        )
+    else:
+        guide_line = Content.assemble(
+            (f"{prefix_indent}Guide DNA : ", "bold"),
+            ("Not provided", "dim"),
+        )
+
+    match_line = Content.assemble(
+        (f"{prefix_indent}Alignment : ", "bold"),
+        _build_alignment_match_line(
+            target_seq,
+            set(analysis["mismatch_indices"]),
+            target=guide_seq,
+        ),
+    )
+
+    if target_seq is not None:
+        target_line = Content.assemble(
+            (f"{prefix_indent}Target DNA: ", "bold"),
+            _format_highlighted_sequence(
+                target_seq,
+                analysis["target_mismatch_set"],
+                match_indices=match_indices,
+                overlap_len=overlap_len,
+            ),
+        )
+    else:
+        target_line = Content.assemble(
+            (f"{prefix_indent}Target DNA: ", "bold"),
+            ("Not available", "dim"),
+        )
+
+    return ruler_line, guide_line, match_line, target_line, analysis
+
+
+def _risk_badge_style(risk_label: str) -> str:
+    """Return a readable Textual style for an actual risk classification label."""
+    norm = risk_label.strip().lower()
+    if any(tok in norm for tok in ("high", "critical", "severe")):
+        return "bold bright_red"
+    if any(tok in norm for tok in ("med", "mod")):
+        return "bold yellow"
+    if any(tok in norm for tok in ("low", "min", "none")):
+        return "green"
+    return "bold cyan"
 
 
 def _bold_label(prefix: str, value: str, *, style: str | None = None) -> Content:
@@ -1589,12 +1854,21 @@ class ResultsPanel(Container):
             id="results-placeholder",
             classes="results-empty",
         )
+        self.results_table = DataTable(
+            id="alignment-results-table",
+            show_cursor=True,
+            cursor_type="row",
+        )
         self.detail_header_label = Label(
             "[b]Selected Match:[/b] None selected",
             id="alignment-detail-header",
         )
+        self.ruler_line_label = Label(
+            "[b]Position  :[/b] --",
+            id="alignment-ruler-line",
+        )
         self.target_line_label = Label(
-            "[b]Target    :[/b] Not provided",
+            "[b]Guide DNA :[/b] Not provided",
             id="alignment-target-line",
         )
         self.match_line_label = Label(
@@ -1602,7 +1876,7 @@ class ResultsPanel(Container):
             id="alignment-match-line",
         )
         self.offtarget_line_label = Label(
-            "[b]Off-Target:[/b] --",
+            "[b]Target DNA:[/b] --",
             id="alignment-offtarget-line",
         )
         self.mismatch_info_label = Label(
@@ -1615,26 +1889,65 @@ class ResultsPanel(Container):
         yield self.results_status_label
         yield self.demo_label
         yield self.placeholder_label
-        yield DataTable(
-            id="alignment-results-table",
-            show_cursor=True,
-            cursor_type="row",
-        )
-        yield Container(
+        yield self.results_table
+        detail_box = Container(
             self.detail_header_label,
+            self.ruler_line_label,
             self.target_line_label,
             self.match_line_label,
             self.offtarget_line_label,
             self.mismatch_info_label,
             id="alignment-detail-box",
         )
+        detail_box.border_title = "Selected Alignment Comparison"
+        yield detail_box
+
+    def ensure_columns(self) -> None:
+        """Ensure all five alignment columns exist on the table."""
+        if len(self.results_table.columns) == 0:
+            for label, width in self._COLUMNS:
+                self.results_table.add_column(label, width=width)
+
+    def _populate_alignment_table(self) -> None:
+        """Populate the alignment DataTable rows from ``self._records`` when mounted."""
+        if not _has_active_app(self.results_table):
+            return
+        self.ensure_columns()
+        self.results_table.clear()
+        for row in self._records:
+            matched_raw = row.get("matched_sequence")
+            matched_clean = _clean_sequence_text(matched_raw)
+            row_target = row.get("target_sequence", self._default_target_sequence)
+            if matched_clean is not None:
+                analysis = _analyze_sequence_alignment(
+                    row_target,
+                    matched_clean,
+                    mismatch_positions=row.get("mismatch_positions"),
+                )
+                seq_cell: Content | str = _format_highlighted_sequence(
+                    matched_clean,
+                    analysis["target_mismatch_set"],
+                    match_indices=analysis["match_indices"] if analysis["has_both"] else None,
+                    overlap_len=analysis["overlap_len"] if analysis["has_both"] else None,
+                )
+            else:
+                seq_cell = Content.styled("Not available", "dim")
+
+            mm_count = _extract_mismatch_count(row)
+            mm_display = str(mm_count) if mm_count is not None else "Not available"
+            self.results_table.add_row(
+                str(row.get("record_id", "--")),
+                str(row.get("start", "--")),
+                str(row.get("end", "--")),
+                seq_cell,
+                mm_display,
+            )
 
     def on_mount(self) -> None:
         """Add columns to the DataTable once the app context is live."""
-        table: DataTable = self.query_one("#alignment-results-table", DataTable)
-        if len(table.columns) == 0:
-            for label, width in self._COLUMNS:
-                table.add_column(label, width=width)
+        self.ensure_columns()
+        if self._records:
+            self._populate_alignment_table()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Update the sequence alignment detail box as the user navigates rows."""
@@ -1655,7 +1968,7 @@ class ResultsPanel(Container):
     ) -> None:
         """Update summary labels, placeholder visibility, and selected alignment detail."""
         self._records = [dict(r) for r in records]
-        self._default_target_sequence = target_sequence
+        self._default_target_sequence = _clean_sequence_text(target_sequence)
 
         if not self._records:
             self.mismatch_summary_label.update("[b]Mismatch counts:[/b] None recorded")
@@ -1665,16 +1978,25 @@ class ResultsPanel(Container):
             self.clear_detail_view()
             return
 
-        total_mismatches = sum(int(r["mismatch_count"]) for r in self._records)
-        exact_matches = sum(1 for r in self._records if int(r["mismatch_count"]) == 0)
-        mismatched_sites = len(self._records) - exact_matches
+        mm_values = [mm for r in self._records if (mm := _extract_mismatch_count(r)) is not None]
+        if mm_values:
+            total_mismatches = sum(mm_values)
+            exact_matches = sum(1 for mm in mm_values if mm == 0)
+            mismatched_sites = len(mm_values) - exact_matches
+            self.mismatch_summary_label.update(
+                f"[b]Mismatch counts:[/b] {total_mismatches} total "
+                f"(exact: {exact_matches}, with mismatches: {mismatched_sites})"
+            )
+        else:
+            self.mismatch_summary_label.update("[b]Mismatch counts:[/b] Not available")
 
-        self.mismatch_summary_label.update(
-            f"[b]Mismatch counts:[/b] {total_mismatches} total "
-            f"(exact: {exact_matches}, with mismatches: {mismatched_sites})"
+        guide_suffix = (
+            f" | [b]Guide:[/b] {self._default_target_sequence}"
+            if self._default_target_sequence is not None
+            else ""
         )
         self.results_status_label.update(
-            f"[b]Alignment results:[/b] {len(self._records)} site(s) loaded"
+            f"[b]Alignment results:[/b] {len(self._records)} site(s) loaded{guide_suffix}"
         )
         self.placeholder_label.display = False
         self.show_record_detail(0)
@@ -1682,71 +2004,53 @@ class ResultsPanel(Container):
     def clear_detail_view(self) -> None:
         """Reset the alignment detail view to its empty state."""
         self.detail_header_label.update("[b]Selected Match:[/b] None selected")
-        self.target_line_label.update("[b]Target    :[/b] Not provided")
+        self.ruler_line_label.update("[b]Position  :[/b] --")
+        self.target_line_label.update("[b]Guide DNA :[/b] Not provided")
         self.match_line_label.update("[b]Alignment :[/b] --")
-        self.offtarget_line_label.update("[b]Off-Target:[/b] --")
+        self.offtarget_line_label.update("[b]Target DNA:[/b] --")
         self.mismatch_info_label.update("[b]Mismatches:[/b] None recorded")
 
     def show_record_detail(self, index: int) -> None:
-        """Render target vs off-target sequence comparison for record at ``index``."""
+        """Render guide vs target sequence comparison for record at ``index``."""
         if not (0 <= index < len(self._records)):
             self.clear_detail_view()
             return
 
         record = self._records[index]
-        matched_seq = str(record["matched_sequence"])
-        target_seq = record.get("target_sequence")
-        if target_seq is None:
-            target_seq = self._default_target_sequence
-        if target_seq is not None:
-            target_seq = str(target_seq)
+        matched_seq = _first_non_empty_text(
+            record,
+            ("matched_sequence", "off_target_sequence", "sequence", "off_target", "aligned_sequence"),
+        )
+        target_seq = (
+            _first_non_empty_text(
+                record,
+                ("target_sequence", "target", "guide_sequence", "sgRNA", "query_sequence", "guide", "protospacer"),
+            )
+            or self._default_target_sequence
+        )
+        mismatch_count = _extract_mismatch_count(record)
+        mm_header = str(mismatch_count) if mismatch_count is not None else "Not available"
 
-        mismatch_indices = _resolve_mismatch_indices(
+        ruler_line, guide_line, match_line, target_line, analysis = _build_sequence_comparison_lines(
+            target_seq,
             matched_seq,
             mismatch_positions=record.get("mismatch_positions"),
-            target_sequence=target_seq,
         )
-        mismatch_set = set(mismatch_indices)
-        mismatch_count = int(record["mismatch_count"])
 
         self.detail_header_label.update(
-            f"[b]Selected Match:[/b] {record['record_id']} "
-            f"({record['start']}..{record['end']}) | Mismatches: {mismatch_count}"
+            f"[b]Selected Match:[/b] {record.get('record_id', '--')} "
+            f"({record.get('start', '--')}..{record.get('end', '--')}) | Mismatches: {mm_header}"
         )
-
-        if target_seq is not None:
-            self.target_line_label.update(
-                Content.assemble(("Target    : ", "bold"), (target_seq, "cyan"))
-            )
-        else:
-            self.target_line_label.update("[b]Target    :[/b] Not provided")
-
-        self.match_line_label.update(
+        self.ruler_line_label.update(ruler_line)
+        self.target_line_label.update(guide_line)
+        self.match_line_label.update(match_line)
+        self.offtarget_line_label.update(target_line)
+        self.mismatch_info_label.update(
             Content.assemble(
-                ("Alignment : ", "bold"),
-                _build_alignment_match_line(matched_seq, mismatch_set, target=target_seq),
+                ("Mismatches: ", "bold"),
+                _format_mismatch_detail_text(mismatch_count, analysis).removeprefix("Mismatches: "),
             )
         )
-
-        self.offtarget_line_label.update(
-            Content.assemble(
-                ("Off-Target: ", "bold"),
-                _format_highlighted_sequence(matched_seq, mismatch_set),
-            )
-        )
-
-        if mismatch_indices:
-            pos_0 = ", ".join(str(p) for p in mismatch_indices)
-            pos_1 = ", ".join(str(p + 1) for p in mismatch_indices)
-            self.mismatch_info_label.update(
-                _bold_label("Mismatches: ", f"0-based [{pos_0}] | 1-based [{pos_1}]")
-            )
-        elif mismatch_count == 0:
-            self.mismatch_info_label.update("[b]Mismatches:[/b] Exact match (0 mismatches)")
-        else:
-            self.mismatch_info_label.update(
-                f"[b]Mismatches:[/b] {mismatch_count} recorded (positions not provided)"
-            )
 
     def set_demo_label_visible(self, visible: bool = True) -> None:
         """Toggle visibility and text of the demo data label."""
@@ -1769,7 +2073,9 @@ class ResultsPanel(Container):
                 "#status-mismatch-counts": self.mismatch_summary_label,
                 "#status-alignment-results": self.results_status_label,
                 "#results-placeholder": self.placeholder_label,
+                "#alignment-results-table": self.results_table,
                 "#alignment-detail-header": self.detail_header_label,
+                "#alignment-ruler-line": self.ruler_line_label,
                 "#alignment-target-line": self.target_line_label,
                 "#alignment-match-line": self.match_line_label,
                 "#alignment-offtarget-line": self.offtarget_line_label,
@@ -1889,8 +2195,12 @@ class ScoringResultsPanel(Container):
             "[b]Selected Scored Site:[/b] None selected",
             id="scoring-detail-header",
         )
+        self.scoring_detail_ruler_widget = Label(
+            "[b]Position  :[/b] --",
+            id="scoring-detail-ruler",
+        )
         self.scoring_detail_target_widget = Label(
-            "[b]Target    :[/b] Not available",
+            "[b]Guide DNA :[/b] Not provided",
             id="scoring-detail-target",
         )
         self.scoring_detail_alignment_widget = Label(
@@ -1898,7 +2208,7 @@ class ScoringResultsPanel(Container):
             id="scoring-detail-alignment",
         )
         self.scoring_detail_offtarget_widget = Label(
-            "[b]Off-Target:[/b] --",
+            "[b]Target DNA:[/b] --",
             id="scoring-detail-offtarget",
         )
         self.scoring_detail_pam_mismatch_widget = Label(
@@ -1914,13 +2224,15 @@ class ScoringResultsPanel(Container):
         yield self.scoring_status_widget
         yield self.scoring_error_widget
         yield self.scoring_summary_widget
-        yield Container(
+        summary_box = Container(
             self.summary_totals_widget,
             self.summary_risks_widget,
             self.summary_mismatches_widget,
             id="scoring-summary-stats-box",
         )
-        yield Container(
+        summary_box.border_title = "Summary Statistics"
+        yield summary_box
+        controls_box = Container(
             self.controls_status_widget,
             Horizontal(
                 self.risk_filter_select,
@@ -1934,15 +2246,20 @@ class ScoringResultsPanel(Container):
             ),
             id="scoring-controls-box",
         )
-        yield Container(
+        controls_box.border_title = "Filter & Sort"
+        yield controls_box
+        ranking_box = Container(
             self.scoring_ranking_header_widget,
             self.scoring_ranking_list_widget,
             id="scoring-ranking-box",
         )
+        ranking_box.border_title = "Candidate Comparison"
+        yield ranking_box
         yield self.scoring_empty_widget
         yield self.scoring_table
-        yield Container(
+        detail_box = Container(
             self.scoring_detail_header_widget,
+            self.scoring_detail_ruler_widget,
             self.scoring_detail_target_widget,
             self.scoring_detail_alignment_widget,
             self.scoring_detail_offtarget_widget,
@@ -1950,6 +2267,8 @@ class ScoringResultsPanel(Container):
             self.scoring_detail_scores_widget,
             id="scoring-detail-box",
         )
+        detail_box.border_title = "Selected Candidate Comparison"
+        yield detail_box
 
     def _enable_select_events(self) -> None:
         """Enable interactive Select.Changed handling after initial mount settles."""
@@ -2019,9 +2338,10 @@ class ScoringResultsPanel(Container):
         self.scoring_detail_header_widget.update(
             "[b]Selected Scored Site:[/b] None selected"
         )
-        self.scoring_detail_target_widget.update("[b]Target    :[/b] Not available")
+        self.scoring_detail_ruler_widget.update("[b]Position  :[/b] --")
+        self.scoring_detail_target_widget.update("[b]Guide DNA :[/b] Not provided")
         self.scoring_detail_alignment_widget.update("[b]Alignment :[/b] --")
-        self.scoring_detail_offtarget_widget.update("[b]Off-Target:[/b] --")
+        self.scoring_detail_offtarget_widget.update("[b]Target DNA:[/b] --")
         self.scoring_detail_pam_mismatch_widget.update(
             "[b]Mismatch & PAM:[/b] Mismatches: -- | PAM: --"
         )
@@ -2036,7 +2356,7 @@ class ScoringResultsPanel(Container):
         failed: bool = False,
         status: str | None = None,
     ) -> None:
-        """Render a concise, beginner-friendly ranked off-target leaderboard."""
+        """Render a clean candidate comparison view with guide/target alignment and mismatch details."""
         if not records:
             self.scoring_ranking_header_widget.update(
                 "[b]Ranked Off-Target Candidates:[/b] None available"
@@ -2090,16 +2410,10 @@ class ScoringResultsPanel(Container):
         parts: list[str | tuple[str, str] | Content] = []
         for idx, item in enumerate(records[:max_shown]):
             if idx > 0:
-                parts.append("\n")
+                parts.append("\n\n")
             rank_val = item.get("_display_rank")
             rank_label = f"#{rank_val}" if rank_val is not None else "Unranked"
             site_label = str(item.get("record_id") or f"Site {idx + 1}")
-            offtarget_raw = item.get("off_target_sequence")
-            seq_preview = (
-                str(offtarget_raw)
-                if offtarget_raw is not None and str(offtarget_raw).strip()
-                else "Sequence unavailable"
-            )
             score_val, score_kind = _extract_primary_score(item)
             if score_val is not None:
                 score_str = (
@@ -2112,29 +2426,54 @@ class ScoringResultsPanel(Container):
 
             mm_count = _extract_mismatch_count(item)
             mm_str = str(mm_count) if mm_count is not None else "Not available"
-            target_raw = item.get("target_sequence")
-            if offtarget_raw is not None and str(offtarget_raw).strip():
-                mm_positions = _resolve_mismatch_indices(
-                    str(offtarget_raw),
-                    mismatch_positions=item.get("mismatch_positions"),
-                    target_sequence=str(target_raw) if target_raw is not None else None,
-                )
-            else:
-                mm_positions = _extract_raw_mismatch_positions(item)
-            pos_str = (
-                f" [{', '.join(str(p) for p in mm_positions)}]"
-                if mm_positions
-                else ""
-            )
             pam_str = _format_pam_display(item, include_score=False)
             risk_cls = _extract_risk_classification(item)
-            risk_suffix = f" | Risk: {risk_cls}" if risk_cls is not None else ""
+
+            _, guide_line, match_line, target_line, analysis = _build_sequence_comparison_lines(
+                item.get("target_sequence"),
+                item.get("off_target_sequence"),
+                mismatch_positions=item.get("mismatch_positions"),
+                prefix_indent="   ",
+            )
 
             parts.append((f"{rank_label} ", "bold cyan" if rank_val is not None else "bold yellow"))
-            parts.append(f"{site_label} ({seq_preview}) | ")
-            parts.append(
-                f"Score: {score_str}{risk_suffix} | Mismatches: {mm_str}{pos_str} | PAM: {pam_str}"
-            )
+            parts.append((site_label, "bold"))
+            parts.append(f" | Score: {score_str}")
+            if risk_cls is not None:
+                parts.append(" | Risk: ")
+                parts.append((risk_cls, _risk_badge_style(risk_cls)))
+            parts.append(f" | Mismatches: {mm_str} | PAM: {pam_str}")
+            parts.append("\n")
+            parts.append(guide_line)
+            parts.append("\n")
+            parts.append(match_line)
+            parts.append("\n")
+            parts.append(target_line)
+
+            diff_tokens = _format_base_diff_tokens(analysis)
+            mm_indices = analysis["mismatch_indices"]
+            diff_parts: list[str] = []
+            if mm_indices:
+                pos_0 = ", ".join(str(p) for p in mm_indices)
+                pos_1 = ", ".join(str(p + 1) for p in mm_indices)
+                diff_parts.append(f"pos: [{pos_0}] | 1-based: [{pos_1}]")
+                if diff_tokens:
+                    diff_parts.append(", ".join(diff_tokens))
+            elif mm_count == 0:
+                diff_parts.append("Exact match (0 mismatches)")
+            elif mm_count is not None and mm_count > 0:
+                diff_parts.append("Positions not provided")
+            else:
+                diff_parts.append("Position details unavailable")
+
+            if analysis["length_differs"]:
+                g_len = len(analysis["guide_seq"])
+                t_len = len(analysis["target_seq"])
+                diff_parts.append(f"Length diff: Guide {g_len} nt vs Target {t_len} nt")
+
+            parts.append("\n")
+            parts.append(("   Diffs     : ", "bold dim"))
+            parts.append(" | ".join(diff_parts))
 
         if len(records) > max_shown:
             parts.append(
@@ -2143,25 +2482,12 @@ class ScoringResultsPanel(Container):
         self.scoring_ranking_list_widget.update(Content.assemble(*parts))
 
     def show_scoring_detail(self, index: int) -> None:
-        """Render organized rank, mismatch, PAM, and calculated scoring details for ``index``."""
+        """Render organized rank, sequence comparison, mismatch, PAM, and scoring details for ``index``."""
         if not (0 <= index < len(self._records)):
             self.clear_detail_view()
             return
 
         item = self._records[index]
-        target_raw = item.get("target_sequence")
-        target_seq = (
-            str(target_raw).strip()
-            if target_raw is not None and str(target_raw).strip()
-            else None
-        )
-        offtarget_raw = item.get("off_target_sequence")
-        offtarget_seq = (
-            str(offtarget_raw).strip()
-            if offtarget_raw is not None and str(offtarget_raw).strip()
-            else None
-        )
-
         mismatch_count = _extract_mismatch_count(item)
         pam_display = _format_pam_display(item, include_score=True)
 
@@ -2174,15 +2500,11 @@ class ScoringResultsPanel(Container):
         total_loaded = len(self._all_records) if self._all_records else len(self._records)
         rank_prefix = f"Rank #{rank_val} of {total_loaded}" if rank_val is not None else "Unranked"
 
-        if offtarget_seq is not None:
-            mismatch_indices = _resolve_mismatch_indices(
-                offtarget_seq,
-                mismatch_positions=item.get("mismatch_positions"),
-                target_sequence=target_seq,
-            )
-        else:
-            mismatch_indices = _extract_raw_mismatch_positions(item)
-        mismatch_set = set(mismatch_indices)
+        ruler_line, guide_line, match_line, target_line, analysis = _build_sequence_comparison_lines(
+            item.get("target_sequence"),
+            item.get("off_target_sequence"),
+            mismatch_positions=item.get("mismatch_positions"),
+        )
 
         site_label = str(item.get("record_id") or f"Site #{index + 1}")
         coord_parts: list[str] = []
@@ -2203,57 +2525,29 @@ class ScoringResultsPanel(Container):
             else f"{primary_label} Score: {primary_score:.4f}"
         )
         risk_cls = _extract_risk_classification(item)
-        header_risk_suffix = f" | Risk: {risk_cls}" if risk_cls is not None else ""
-        self.scoring_detail_header_widget.update(
-            _bold_label(
-                "Selected Scored Site: ",
-                f"{rank_prefix} | {site_label}{coord_suffix} | {header_score_text}{header_risk_suffix}",
-            )
-        )
+        header_parts: list[str | tuple[str, str]] = [
+            ("Selected Scored Site: ", "bold"),
+            f"{rank_prefix} | {site_label}{coord_suffix} | {header_score_text}",
+        ]
+        if risk_cls is not None:
+            header_parts.append(" | Risk: ")
+            header_parts.append((risk_cls, _risk_badge_style(risk_cls)))
+        self.scoring_detail_header_widget.update(Content.assemble(*header_parts))
 
-        if target_seq is not None:
-            self.scoring_detail_target_widget.update(
-                Content.assemble(("Target    : ", "bold"), (target_seq, "cyan"))
-            )
-        else:
-            self.scoring_detail_target_widget.update("[b]Target    :[/b] Not provided")
+        self.scoring_detail_ruler_widget.update(ruler_line)
+        self.scoring_detail_target_widget.update(guide_line)
+        self.scoring_detail_alignment_widget.update(match_line)
+        self.scoring_detail_offtarget_widget.update(target_line)
 
-        if offtarget_seq is not None:
-            self.scoring_detail_alignment_widget.update(
-                Content.assemble(
-                    ("Alignment : ", "bold"),
-                    _build_alignment_match_line(offtarget_seq, mismatch_set, target=target_seq),
-                )
-            )
-            self.scoring_detail_offtarget_widget.update(
-                Content.assemble(
-                    ("Off-Target: ", "bold"),
-                    _format_highlighted_sequence(offtarget_seq, mismatch_set),
-                )
-            )
-        else:
-            self.scoring_detail_alignment_widget.update("[b]Alignment :[/b] --")
-            self.scoring_detail_offtarget_widget.update("[b]Off-Target:[/b] Not available")
-
-        if mismatch_count is None:
-            mm_part = "Mismatches: Not available"
-            if mismatch_indices:
-                pos_0 = ", ".join(str(p) for p in mismatch_indices)
-                mm_part += f" (pos: [{pos_0}])"
-        elif mismatch_indices:
-            pos_0 = ", ".join(str(p) for p in mismatch_indices)
-            pos_1 = ", ".join(str(p + 1) for p in mismatch_indices)
-            mm_part = f"Mismatches: {mismatch_count} (pos: [{pos_0}] | 1-based: [{pos_1}])"
-        elif mismatch_count == 0:
-            mm_part = "Mismatches: 0 (Exact match)"
-        else:
-            mm_part = f"Mismatches: {mismatch_count} (positions not provided)"
-
+        mm_detail = _format_mismatch_detail_text(mismatch_count, analysis)
         self.scoring_detail_pam_mismatch_widget.update(
-            _bold_label("Mismatch & PAM: ", f"{mm_part} | PAM: {pam_display}")
+            _bold_label("Mismatch & PAM: ", f"{mm_detail} | PAM: {pam_display}")
         )
 
-        score_parts = [f"Severity: {sev_display}"]
+        score_parts: list[str | tuple[str, str]] = [
+            ("Calculated Scores: ", "bold"),
+            f"Severity: {sev_display}",
+        ]
         for key, label in (
             ("cfd_score", "CFD"),
             ("mit_score", "MIT"),
@@ -2265,7 +2559,7 @@ class ScoringResultsPanel(Container):
         ):
             val = item.get(key)
             if _is_valid_number(val):
-                score_parts.append(f"{label}: {float(val):.4f}")
+                score_parts.append(f" | {label}: {float(val):.4f}")
         shown_risk_labels: set[str] = set()
         for key, label in (
             ("severity_classification", "Classification"),
@@ -2284,11 +2578,11 @@ class ScoringResultsPanel(Container):
                 if label in shown_risk_labels:
                     continue
                 shown_risk_labels.add(label)
-                score_parts.append(f"{label}: {str(val).strip()}")
+                val_text = str(val).strip()
+                score_parts.append(f" | {label}: ")
+                score_parts.append((val_text, _risk_badge_style(val_text)))
 
-        self.scoring_detail_scores_widget.update(
-            _bold_label("Calculated Scores: ", " | ".join(score_parts))
-        )
+        self.scoring_detail_scores_widget.update(Content.assemble(*score_parts))
 
     def _populate_scoring_table(self) -> None:
         """Populate the scoring DataTable rows from ``self._records`` when mounted."""
@@ -2297,18 +2591,37 @@ class ScoringResultsPanel(Container):
         self.ensure_columns()
         self.scoring_table.clear()
         for item in self._records:
-            target_raw = item.get("target_sequence")
-            target_seq = (
-                str(target_raw).strip()
-                if target_raw is not None and str(target_raw).strip()
-                else "Not provided"
+            analysis = _analyze_sequence_alignment(
+                item.get("target_sequence"),
+                item.get("off_target_sequence"),
+                mismatch_positions=item.get("mismatch_positions"),
             )
-            offtarget_raw = item.get("off_target_sequence")
-            offtarget_seq = (
-                str(offtarget_raw).strip()
-                if offtarget_raw is not None and str(offtarget_raw).strip()
-                else "Not available"
-            )
+            guide_seq = analysis["guide_seq"]
+            offtarget_seq = analysis["target_seq"]
+            has_both = analysis["has_both"]
+            overlap_len = analysis["overlap_len"] if has_both else None
+            match_indices = analysis["match_indices"] if has_both else None
+
+            if guide_seq is not None:
+                formatted_guide: Content | str = _format_highlighted_sequence(
+                    guide_seq,
+                    analysis["guide_mismatch_set"],
+                    match_indices=match_indices,
+                    overlap_len=overlap_len,
+                )
+            else:
+                formatted_guide = Content.styled("Not provided", "dim")
+
+            if offtarget_seq is not None:
+                formatted_offtarget: Content | str = _format_highlighted_sequence(
+                    offtarget_seq,
+                    analysis["target_mismatch_set"],
+                    match_indices=match_indices,
+                    overlap_len=overlap_len,
+                )
+            else:
+                formatted_offtarget = Content.styled("Not available", "dim")
+
             pam_display = _format_pam_display(item, include_score=False)
 
             sev_raw = item.get("severity_score")
@@ -2323,22 +2636,8 @@ class ScoringResultsPanel(Container):
             mm_count = _extract_mismatch_count(item)
             mm_display = str(mm_count) if mm_count is not None else "Not available"
 
-            if offtarget_raw is not None and str(offtarget_raw).strip():
-                mismatch_indices = set(
-                    _resolve_mismatch_indices(
-                        offtarget_seq,
-                        mismatch_positions=item.get("mismatch_positions"),
-                        target_sequence=target_seq if target_raw is not None and str(target_raw).strip() else None,
-                    )
-                )
-                formatted_offtarget: Content | str = _format_highlighted_sequence(
-                    offtarget_seq, mismatch_indices
-                )
-            else:
-                formatted_offtarget = Content.styled("Not available", "dim")
-
             self.scoring_table.add_row(
-                target_seq,
+                formatted_guide,
                 formatted_offtarget,
                 mm_display,
                 pam_display,
@@ -2850,6 +3149,7 @@ class ScoringResultsPanel(Container):
                 "#scoring-empty-state": self.scoring_empty_widget,
                 "#scoring-results-table": self.scoring_table,
                 "#scoring-detail-header": self.scoring_detail_header_widget,
+                "#scoring-detail-ruler": self.scoring_detail_ruler_widget,
                 "#scoring-detail-target": self.scoring_detail_target_widget,
                 "#scoring-detail-alignment": self.scoring_detail_alignment_widget,
                 "#scoring-detail-offtarget": self.scoring_detail_offtarget_widget,
@@ -3286,7 +3586,9 @@ class GeneWeaverApp(App):
                 "#status-mismatch-counts",
                 "#status-alignment-results",
                 "#results-placeholder",
+                "#alignment-results-table",
                 "#alignment-detail-header",
+                "#alignment-ruler-line",
                 "#alignment-target-line",
                 "#alignment-match-line",
                 "#alignment-offtarget-line",
@@ -3312,6 +3614,7 @@ class GeneWeaverApp(App):
                 "#scoring-empty-state",
                 "#scoring-results-table",
                 "#scoring-detail-header",
+                "#scoring-detail-ruler",
                 "#scoring-detail-target",
                 "#scoring-detail-alignment",
                 "#scoring-detail-offtarget",
@@ -3620,17 +3923,6 @@ class GeneWeaverApp(App):
         Raises:
             ValueError: if any dict is missing a required field.
         """
-        # Locate the DataTable widget — may live inside ResultsPanel
-        try:
-            table: DataTable = super().query_one("#alignment-results-table", DataTable)
-        except Exception:
-            table = self.results_panel.query_one("#alignment-results-table", DataTable)
-
-        # Ensure table columns exist if called before app mount
-        if len(table.columns) == 0 and hasattr(self, "results_panel"):
-            for label, width in self.results_panel._COLUMNS:
-                table.add_column(label, width=width)
-
         # Validate all rows up-front before touching the table
         for idx, row in enumerate(results):
             missing = _REQUIRED_RESULT_FIELDS - row.keys()
@@ -3640,32 +3932,12 @@ class GeneWeaverApp(App):
                     f"{', '.join(sorted(missing))}"
                 )
 
-        # Clear previous rows, then insert new ones with mismatch highlighting
-        table.clear()
-        for row in results:
-            matched_seq = str(row["matched_sequence"])
-            row_target = row.get("target_sequence", target_sequence)
-            mismatch_indices = set(
-                _resolve_mismatch_indices(
-                    matched_seq,
-                    mismatch_positions=row.get("mismatch_positions"),
-                    target_sequence=str(row_target) if row_target is not None else None,
-                )
-            )
-            seq_cell = _format_highlighted_sequence(matched_seq, mismatch_indices)
-            table.add_row(
-                str(row["record_id"]),
-                str(row["start"]),
-                str(row["end"]),
-                seq_cell,
-                str(row["mismatch_count"]),
-            )
-
         self.results_panel.set_alignment_records(
             results,
             target_sequence=target_sequence,
             empty_message=empty_message,
         )
+        self.results_panel._populate_alignment_table()
 
     def refresh_distributed_status(self, client=None) -> dict:
         """Detect Dask availability in the current environment and update the panel."""
@@ -4195,7 +4467,8 @@ class GeneWeaverApp(App):
         if isinstance(row.get("mismatch_positions"), (list, tuple)):
             normalized["mismatch_positions"] = list(row["mismatch_positions"])
         row_target = _first_non_empty_text(
-            row, ("target_sequence", "target", "guide_sequence", "sgRNA", "query_sequence")
+            row,
+            ("target_sequence", "target", "guide_sequence", "sgRNA", "query_sequence", "guide", "protospacer"),
         )
         if row_target is not None:
             normalized["target_sequence"] = row_target
@@ -4368,7 +4641,8 @@ class GeneWeaverApp(App):
                     workers_unavailable = True
 
         target_seq = _first_non_empty_text(
-            pipeline_result, ("target_sequence", "guide_sequence", "sgRNA", "query_sequence")
+            pipeline_result,
+            ("target_sequence", "guide_sequence", "sgRNA", "query_sequence", "guide", "protospacer", "target"),
         )
 
         alignment_raw = None
